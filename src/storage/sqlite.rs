@@ -157,6 +157,65 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Merge `source_track_id` into `target_track_id` while maintaining a flat 1-hop invariant.
+    ///
+    /// Rejects self-merges, missing track IDs, and cycles, and flattens any tracks previously
+    /// pointing to `source_track_id` directly onto the resolved root of `target_track_id`.
+    pub fn merge_tracks(
+        &mut self,
+        source_track_id: i64,
+        target_track_id: i64,
+    ) -> Result<(), StorageError> {
+        if source_track_id == target_track_id {
+            return Err(StorageError::Database(
+                "cannot merge a track into itself".to_string(),
+            ));
+        }
+
+        let tx = self.conn.transaction().map_err(db_err)?;
+
+        let source_exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM tracks WHERE id = ?1",
+                params![source_track_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if source_exists.is_none() {
+            return Err(StorageError::Database("source track not found".to_string()));
+        }
+
+        let target_root: Option<i64> = tx
+            .query_row(
+                "SELECT COALESCE(merged_into_track_id, id) FROM tracks WHERE id = ?1",
+                params![target_track_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some(root_id) = target_root else {
+            return Err(StorageError::Database("target track not found".to_string()));
+        };
+
+        if root_id == source_track_id {
+            return Err(StorageError::Database(
+                "cannot merge a track into its own merged target".to_string(),
+            ));
+        }
+
+        tx.execute(
+            "UPDATE tracks
+             SET merged_into_track_id = ?1
+             WHERE id = ?2 OR merged_into_track_id = ?2",
+            params![root_id, source_track_id],
+        )
+        .map_err(db_err)?;
+
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
     /// Compute on-demand analytics for a given time range, sort metric, and optional source filter.
     pub fn query_analytics(
         &self,
@@ -818,5 +877,45 @@ mod tests {
             .unwrap();
         assert_eq!(custom.total_plays, 1);
         assert_eq!(custom.top_tracks[0].label, "Old Favorite");
+    }
+
+    #[test]
+    fn merge_tracks_flattens_chains_and_rejects_self_merge() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let now = 3_000_000;
+
+        let a = seed_session(&mut store, "Spotify.exe", "Song A", "Artist", now - 30, 40_000, PlayOutcome::Played);
+        let b = seed_session(&mut store, "Chrome", "Song B", "Artist", now - 20, 50_000, PlayOutcome::Played);
+        let c = seed_session(&mut store, "Edge", "Song C", "Artist", now - 10, 60_000, PlayOutcome::Played);
+
+        assert!(store.merge_tracks(a.id, a.id).is_err());
+
+        // Merge A -> B, then B -> C. A must flatten directly to C.
+        store.merge_tracks(a.id, b.id).unwrap();
+        store.merge_tracks(b.id, c.id).unwrap();
+
+        let a_after = store.get_track(a.id).unwrap().unwrap();
+        let b_after = store.get_track(b.id).unwrap().unwrap();
+        assert_eq!(a_after.merged_into_track_id, Some(c.id));
+        assert_eq!(b_after.merged_into_track_id, Some(c.id));
+
+        // Cycle attempt C -> A must fail because A's root is C.
+        assert!(store.merge_tracks(c.id, a.id).is_err());
+
+        let summary = store
+            .query_analytics(
+                &LeaderboardQuery {
+                    range: TimeRange::AllTime,
+                    rank_by: RankBy::Plays,
+                    limit: 10,
+                    source_app: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(summary.top_tracks.len(), 1);
+        assert_eq!(summary.top_tracks[0].track_id, Some(c.id));
+        assert_eq!(summary.top_tracks[0].play_count, 3);
+        assert_eq!(summary.top_tracks[0].total_listened_ms, 150_000);
     }
 }

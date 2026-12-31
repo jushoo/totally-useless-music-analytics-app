@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -78,7 +78,8 @@ async fn main() {
             let limit = positional
                 .get(1)
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(10);
+                .unwrap_or(10)
+                .clamp(1, 1000);
             run_recent(config, limit)
         }
         "help" | "-h" | "--help" => {
@@ -115,6 +116,8 @@ async fn run_serve(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
     let (_np_tx, np_rx) = watch::channel(None);
     let (events_tx, _ev_rx) = broadcast::channel(64);
 
+    let web_cfg = WebServerConfig::from(&config);
+    let (listener, bound_addr) = tumaa::web::bind_listener(&web_cfg, !config.port_explicit).await?;
     let state = Arc::new(AppState {
         store,
         art_cache,
@@ -122,9 +125,9 @@ async fn run_serve(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
         tracking_paused,
         now_playing_rx: np_rx,
         events_tx,
+        bound_port: Some(bound_addr.port()),
+        sse_permits: Arc::new(Semaphore::new(tumaa::web::MAX_SSE_CLIENTS)),
     });
-    let web_cfg = WebServerConfig::from(&config);
-    let (listener, bound_addr) = tumaa::web::bind_listener(&web_cfg, !config.port_explicit).await?;
     if bound_addr.port() != config.port {
         warn!(
             requested_port = config.port,
@@ -162,6 +165,8 @@ async fn run_watch(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
     let (events_tx, _ev_rx) = broadcast::channel(64);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
+    let web_cfg = WebServerConfig::from(&config);
+    let (listener, bound_addr) = tumaa::web::bind_listener(&web_cfg, !config.port_explicit).await?;
     let web_state = Arc::new(AppState {
         store: store.clone(),
         art_cache: art_cache.clone(),
@@ -169,9 +174,9 @@ async fn run_watch(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
         tracking_paused: tracking_paused.clone(),
         now_playing_rx: np_rx,
         events_tx: events_tx.clone(),
+        bound_port: Some(bound_addr.port()),
+        sse_permits: Arc::new(Semaphore::new(tumaa::web::MAX_SSE_CLIENTS)),
     });
-    let web_cfg = WebServerConfig::from(&config);
-    let (listener, bound_addr) = tumaa::web::bind_listener(&web_cfg, !config.port_explicit).await?;
     if bound_addr.port() != config.port {
         warn!(
             requested_port = config.port,
@@ -201,7 +206,7 @@ async fn run_watch(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
     );
 
     let mut last_logged_key: Option<(String, String, String, PlaybackStatus)> = None;
-    let mut last_published_np: Option<NowPlayingState> = None;
+    let mut last_published_key: Option<NowPlayingKey> = None;
 
     loop {
         tokio::select! {
@@ -217,20 +222,29 @@ async fn run_watch(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
 
                 let filtered_snap = match snap {
                     Some(s) => {
-                        let rule_res = store
-                            .lock()
-                            .map_err(|_| "database lock poisoned".to_string())
-                            .and_then(|g| g.get_source_rule(&s.source_app).map_err(|e| e.to_string()));
+                        let store_cl = store.clone();
+                        let app_name = s.source_app.clone();
+                        let rule_res = tokio::task::spawn_blocking(move || {
+                            store_cl
+                                .lock()
+                                .map_err(|_| "database lock poisoned".to_string())
+                                .and_then(|g| g.get_source_rule(&app_name).map_err(|e| e.to_string()))
+                        })
+                        .await;
                         match rule_res {
-                            Ok(rule) => {
+                            Ok(Ok(rule)) => {
                                 if snapshot_allowed_by_rule(&s, rule.as_ref()) {
                                     Some(s)
                                 } else {
                                     None
                                 }
                             }
-                            Err(err) => {
+                            Ok(Err(err)) => {
                                 warn!("failed to read source rule for {}: {err}", s.source_app);
+                                Some(s)
+                            }
+                            Err(err) => {
+                                warn!("source rule worker join failed: {err}");
                                 Some(s)
                             }
                         }
@@ -259,7 +273,7 @@ async fn run_watch(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
                 let pos_hint = filtered_snap.as_ref().and_then(|s| s.position_ms);
 
                 if let Some(completed) = tracker.on_snapshot(filtered_snap, now, ts) {
-                    persist_session(&store, &events_tx, &completed);
+                    persist_session(&store, &events_tx, completed).await;
                 }
 
                 let current_np = tracker.active_session().map(|active| NowPlayingState {
@@ -275,12 +289,13 @@ async fn run_watch(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
                     updated_at_unix: ts,
                 });
 
-                if current_np != last_published_np {
+                let current_key = current_np.as_ref().map(NowPlayingKey::from_state);
+                if current_key != last_published_key {
                     let _ = np_tx.send(current_np.clone());
                     let _ = events_tx.send(LiveEvent::NowPlaying {
-                        state: current_np.clone(),
+                        state: current_np,
                     });
-                    last_published_np = current_np;
+                    last_published_key = current_key;
                 }
             }
         }
@@ -288,7 +303,7 @@ async fn run_watch(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
 
     stop.store(true, Ordering::Release);
     if let Some(completed) = tracker.flush(Instant::now(), unix_now()) {
-        persist_session(&store, &events_tx, &completed);
+        persist_session(&store, &events_tx, completed).await;
     }
     let _ = np_tx.send(None);
     let _ = shutdown_tx.send(());
@@ -297,22 +312,53 @@ async fn run_watch(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-fn persist_session(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NowPlayingKey {
+    source_app: String,
+    title: String,
+    artist: String,
+    album: Option<String>,
+    status: PlaybackStatus,
+    duration_ms: Option<u64>,
+    position_ms: Option<u64>,
+    art_hash: Option<String>,
+}
+
+impl NowPlayingKey {
+    fn from_state(state: &NowPlayingState) -> Self {
+        Self {
+            source_app: state.source_app.clone(),
+            title: state.title.clone(),
+            artist: state.artist.clone(),
+            album: state.album.clone(),
+            status: state.status,
+            duration_ms: state.duration_ms,
+            position_ms: state.position_ms,
+            art_hash: state.art_hash.clone(),
+        }
+    }
+}
+
+async fn persist_session(
     store: &Arc<Mutex<SqliteStore>>,
     events_tx: &broadcast::Sender<LiveEvent>,
-    completed: &tumaa::tracker::CompletedSession,
+    completed: tumaa::tracker::CompletedSession,
 ) {
-    let result = store
-        .lock()
-        .map_err(|_| "database lock poisoned".to_string())
-        .and_then(|mut guard| {
-            guard
-                .record_completed_session(completed)
-                .map_err(|e| e.to_string())
-        });
+    let store_cl = store.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        store_cl
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())
+            .and_then(|mut guard| {
+                guard
+                    .record_completed_session(&completed)
+                    .map_err(|e| e.to_string())
+            })
+    })
+    .await;
 
     match result {
-        Ok((track, event)) => {
+        Ok(Ok((track, event))) => {
             info!(
                 event_id = event.id,
                 track_id = track.id,
@@ -332,8 +378,11 @@ fn persist_session(
                 listened_ms: event.listened_ms,
             });
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             warn!("failed to persist completed session: {err}");
+        }
+        Err(err) => {
+            warn!("session persist worker join failed: {err}");
         }
     }
 }

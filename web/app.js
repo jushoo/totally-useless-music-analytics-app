@@ -1,5 +1,10 @@
 (() => {
   const THEME_KEY = "tumaa-theme";
+  const ART_HASH_RE = /^[0-9a-f]{64}$/;
+
+  function isValidArtHash(hash) {
+    return typeof hash === "string" && ART_HASH_RE.test(hash);
+  }
 
   const state = {
     range: "7d",
@@ -165,7 +170,7 @@
     els.npState.textContent = isPlaying ? "Playing" : np.status === "paused" ? "Paused" : "Stopped";
     els.npState.classList.toggle("inverted", isPlaying);
 
-    if (np.art_hash) {
+    if (isValidArtHash(np.art_hash)) {
       const nextSrc = `/art/${np.art_hash}`;
       if (els.npArtImg.getAttribute("src") !== nextSrc) {
         els.npArtImg.src = nextSrc;
@@ -184,7 +189,14 @@
   function updateNowPlayingProgress() {
     const np = state.nowPlaying;
     if (!np) return;
-    const extraMs = np.status === "playing" ? Math.max(0, performance.now() - state.nowPlayingReceivedAt) : 0;
+    let extraMs = 0;
+    if (np.status === "playing") {
+      if (typeof np.updated_at_unix === "number" && np.updated_at_unix > 0) {
+        extraMs = Math.max(0, Date.now() - np.updated_at_unix * 1000);
+      } else {
+        extraMs = Math.max(0, performance.now() - state.nowPlayingReceivedAt);
+      }
+    }
     const basePos = np.position_ms != null ? np.position_ms : np.listened_ms || 0;
     const dur = np.duration_ms || 0;
     const current = dur > 0 ? Math.min(dur, basePos + extraMs) : basePos + extraMs;
@@ -202,7 +214,7 @@
   function makeThumb(artHash, label, circular) {
     const box = document.createElement("div");
     box.className = circular ? "thumb circle" : "thumb";
-    if (artHash) {
+    if (isValidArtHash(artHash)) {
       const img = document.createElement("img");
       img.src = `/art/${artHash}`;
       img.alt = "";
@@ -458,6 +470,8 @@
           renderNowPlaying(msg.state, false);
         } else if (msg.kind === "session_recorded") {
           refreshLeaderboard().catch(() => {});
+        } else if (msg.kind === "resync") {
+          refreshAll();
         }
       } catch {
         // Ignore malformed SSE payload.
@@ -485,6 +499,12 @@
       state.sort = btn.dataset.sort;
       refreshLeaderboard().catch(() => {});
     });
+  });
+
+  els.npArtImg.addEventListener("error", () => {
+    els.npArtImg.hidden = true;
+    els.npArtImg.removeAttribute("src");
+    els.npArtFallback.hidden = false;
   });
 
   els.refreshBtn.addEventListener("click", () => {

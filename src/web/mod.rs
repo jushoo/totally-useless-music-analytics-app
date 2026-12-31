@@ -6,17 +6,25 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tracing::error;
+
+/// Maximum number of concurrent `/api/events/stream` SSE clients.
+pub const MAX_SSE_CLIENTS: usize = 32;
+
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 use crate::analytics::{LeaderboardQuery, RankBy, TimeRange};
 use crate::config::AppConfig;
@@ -80,6 +88,7 @@ pub enum LiveEvent {
         outcome: PlayOutcome,
         listened_ms: u64,
     },
+    Resync,
 }
 
 /// Shared runtime state passed into Axum handlers.
@@ -90,6 +99,8 @@ pub struct AppState {
     pub tracking_paused: Arc<AtomicBool>,
     pub now_playing_rx: watch::Receiver<Option<NowPlayingState>>,
     pub events_tx: broadcast::Sender<LiveEvent>,
+    pub bound_port: Option<u16>,
+    pub sse_permits: Arc<Semaphore>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,7 +167,124 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/leaderboard", get(leaderboard_handler))
         .route("/api/recent", get(recent_handler))
         .fallback(static_asset_handler)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_middleware,
+        ))
         .with_state(state)
+}
+
+async fn security_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+
+    let host_ok = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| is_allowed_loopback_host(raw, state.bound_port));
+    if !host_ok {
+        return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
+    }
+
+    if let Some(origin_val) = headers.get(header::ORIGIN) {
+        let origin_ok = origin_val
+            .to_str()
+            .ok()
+            .is_some_and(|raw| is_allowed_origin(raw, state.bound_port));
+        if !origin_ok {
+            return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
+        }
+    }
+
+    if let Some(fetch_site) = headers.get("sec-fetch-site") {
+        let site_ok = fetch_site
+            .to_str()
+            .ok()
+            .is_some_and(|raw| matches!(raw, "same-origin" | "same-site" | "none"));
+        if !site_ok {
+            return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
+        }
+    }
+
+    with_security_headers(next.run(req).await)
+}
+
+fn with_security_headers(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP_HEADER),
+    );
+    resp
+}
+
+fn is_allowed_loopback_host(raw: &str, bound_port: Option<u16>) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('@') {
+        return false;
+    }
+
+    let (host, port) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6 != "::1" {
+            return false;
+        }
+        if after.is_empty() {
+            (ipv6, None)
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            let Ok(p) = port_str.parse::<u16>() else {
+                return false;
+            };
+            (ipv6, Some(p))
+        } else {
+            return false;
+        }
+    } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
+        let Ok(p) = port_str.parse::<u16>() else {
+            return false;
+        };
+        (h, Some(p))
+    } else {
+        (trimmed, None)
+    };
+
+    let host_ok = host.eq_ignore_ascii_case("127.0.0.1")
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "::1";
+    if !host_ok {
+        return false;
+    }
+
+    match (port, bound_port) {
+        (Some(p), Some(expected)) => p == expected,
+        (Some(p), None) => p > 0,
+        (None, _) => true,
+    }
+}
+
+fn is_allowed_origin(raw: &str, bound_port: Option<u16>) -> bool {
+    let Some(host_part) = raw.trim().strip_prefix("http://") else {
+        return false;
+    };
+    is_allowed_loopback_host(host_part, bound_port)
 }
 
 /// Bind a loopback listener for `config.host:config.port`, optionally falling back to a nearby
@@ -301,7 +429,14 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
 
     let events_logged = match count_res {
         Ok(Ok(n)) => n,
-        _ => return (StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable").into_response(),
+        Ok(Err(err)) => {
+            error!("health query failed: {err}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+        Err(err) => {
+            error!("health worker join failed: {err}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
     };
 
     Json(HealthResponse {
@@ -322,20 +457,33 @@ async fn now_playing_handler(State(state): State<Arc<AppState>>) -> Json<NowPlay
     })
 }
 
-async fn events_stream_handler(
-    State(state): State<Arc<AppState>>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+async fn events_stream_handler(State(state): State<Arc<AppState>>) -> Response {
+    let Ok(permit) = state.sse_permits.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many live stream connections",
+        )
+            .into_response();
+    };
+
     let initial_event = LiveEvent::NowPlaying {
         state: state.now_playing_rx.borrow().clone(),
     };
-    let initial = tokio_stream::once(Ok(encode_sse_event(&initial_event)));
+    let initial = tokio_stream::once(Ok::<Event, Infallible>(encode_sse_event(&initial_event)));
 
-    let updates = BroadcastStream::new(state.events_tx.subscribe()).filter_map(|msg| match msg {
-        Ok(ev) => Some(Ok(encode_sse_event(&ev))),
-        Err(_) => None,
+    let updates = BroadcastStream::new(state.events_tx.subscribe()).filter_map(move |msg| {
+        let _keep_alive = &permit;
+        match msg {
+            Ok(ev) => Some(Ok::<Event, Infallible>(encode_sse_event(&ev))),
+            Err(BroadcastStreamRecvError::Lagged(_)) => {
+                Some(Ok(encode_sse_event(&LiveEvent::Resync)))
+            }
+        }
     });
 
-    Sse::new(initial.chain(updates)).keep_alive(KeepAlive::default())
+    Sse::new(initial.chain(updates))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 fn encode_sse_event(ev: &LiveEvent) -> Event {
@@ -363,8 +511,14 @@ async fn leaderboard_handler(
 
     match res {
         Ok(Ok(summary)) => Json(summary).into_response(),
-        Ok(Err(err)) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "worker join failed").into_response(),
+        Ok(Err(err)) => {
+            error!("leaderboard query failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("leaderboard worker join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -385,8 +539,14 @@ async fn recent_handler(
 
     match res {
         Ok(Ok(rows)) => Json(rows).into_response(),
-        Ok(Err(err)) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "worker join failed").into_response(),
+        Ok(Err(err)) => {
+            error!("recent query failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("recent worker join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -485,7 +645,10 @@ mod tests {
     async fn spawn_test_server(
         store: SqliteStore,
         art_cache: ArtCache,
+        sse_limit: usize,
     ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let (_np_tx, np_rx) = watch::channel(None);
         let (ev_tx, _ev_rx) = broadcast::channel(16);
         let state = Arc::new(AppState {
@@ -495,10 +658,10 @@ mod tests {
             tracking_paused: Arc::new(AtomicBool::new(false)),
             now_playing_rx: np_rx,
             events_tx: ev_tx,
+            bound_port: Some(addr.port()),
+            sse_permits: Arc::new(Semaphore::new(sse_limit)),
         });
 
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let router = build_router(state);
 
@@ -513,8 +676,20 @@ mod tests {
         (addr, shutdown_tx)
     }
 
-    async fn raw_get(addr: std::net::SocketAddr, target: &str) -> (u16, String, Vec<u8>) {
-        let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    async fn raw_get_with_headers(
+        addr: std::net::SocketAddr,
+        target: &str,
+        extra_headers: &[(&str, &str)],
+        host_override: Option<&str>,
+    ) -> (u16, String, Vec<u8>) {
+        let default_host = format!("127.0.0.1:{}", addr.port());
+        let host = host_override.unwrap_or(&default_host);
+        let mut req = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+
         let buf = tokio::task::spawn_blocking(move || {
             let mut stream = std::net::TcpStream::connect(addr).unwrap();
             stream.write_all(req.as_bytes()).unwrap();
@@ -540,6 +715,10 @@ mod tests {
         (status, headers, body)
     }
 
+    async fn raw_get(addr: std::net::SocketAddr, target: &str) -> (u16, String, Vec<u8>) {
+        raw_get_with_headers(addr, target, &[], None).await
+    }
+
     #[tokio::test]
     async fn serves_dashboard_health_leaderboard_and_art_safely() {
         let dir = unique_temp_dir("routes");
@@ -563,7 +742,7 @@ mod tests {
             })
             .unwrap();
 
-        let (addr, shutdown) = spawn_test_server(store, art_cache).await;
+        let (addr, shutdown) = spawn_test_server(store, art_cache, MAX_SSE_CLIENTS).await;
 
         let (status, headers, body) = raw_get(addr, "/").await;
         assert_eq!(status, 200);
@@ -593,6 +772,60 @@ mod tests {
         assert_eq!(status, 200);
         assert!(headers.to_ascii_lowercase().contains("image/png"));
         assert_eq!(body, png);
+
+        let _ = shutdown.send(());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enforces_host_origin_fetch_site_headers_and_sse_cap() {
+        let dir = unique_temp_dir("security");
+        let art_cache = ArtCache::new(&dir);
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (addr, shutdown) = spawn_test_server(store, art_cache, 0).await;
+
+        let (status, _, _) =
+            raw_get_with_headers(addr, "/api/health", &[], Some("evil.example:8742")).await;
+        assert_eq!(status, 403);
+
+        let (status, _, _) = raw_get_with_headers(
+            addr,
+            "/api/health",
+            &[("Origin", "https://evil.example")],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        let (status, _, _) = raw_get_with_headers(
+            addr,
+            "/api/health",
+            &[("Sec-Fetch-Site", "cross-site")],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        let valid_origin = format!("http://127.0.0.1:{}", addr.port());
+        let (status, headers, _) = raw_get_with_headers(
+            addr,
+            "/api/health",
+            &[
+                ("Origin", valid_origin.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let lower = headers.to_ascii_lowercase();
+        assert!(lower.contains("content-security-policy:"));
+        assert!(lower.contains("x-content-type-options: nosniff"));
+        assert!(lower.contains("x-frame-options: deny"));
+        assert!(lower.contains("referrer-policy: no-referrer"));
+
+        let (status, _, _) = raw_get(addr, "/api/events/stream").await;
+        assert_eq!(status, 429);
 
         let _ = shutdown.send(());
         let _ = std::fs::remove_dir_all(&dir);
