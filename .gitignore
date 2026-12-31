@@ -1,0 +1,17 @@
+/target/
+
+# Private planning notes
+/docs/plan.md
+/docs/plan/
+
+# Local runtime data & databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+/.tumaa-data/
+
+# Environment & OS files
+.env
+.DS_Store
+Thumbs.db

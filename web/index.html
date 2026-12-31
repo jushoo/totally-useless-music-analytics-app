@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TUMAA — Totally Useless Music Analytics App</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div>
+          <h1 class="brand">TUMAA</h1>
+          <p class="subtitle">Totally Useless Music Analytics App · Local-first</p>
+        </div>
+        <div id="daemon-status" class="status-pill status-offline">
+          <span class="dot"></span>
+          <span class="status-text">Scaffold mode</span>
+        </div>
+      </header>
+
+      <section class="now-playing card" aria-label="Now Playing">
+        <div class="art-placeholder" id="np-art">♪</div>
+        <div class="np-meta">
+          <div class="eyebrow">Now Playing</div>
+          <div class="np-title" id="np-title">Nothing playing yet</div>
+          <div class="np-artist" id="np-artist">Start the daemon to track Windows SMTC playback</div>
+        </div>
+        <div class="np-source" id="np-source">—</div>
+      </section>
+
+      <section class="controls">
+        <div class="segmented" role="group" aria-label="Time range">
+          <button class="seg-btn active" data-range="today">Today</button>
+          <button class="seg-btn" data-range="7d">7D</button>
+          <button class="seg-btn" data-range="30d">30D</button>
+          <button class="seg-btn" data-range="all">All Time</button>
+        </div>
+
+        <div class="segmented" role="group" aria-label="Sort by">
+          <button class="seg-btn active" data-sort="plays">Plays</button>
+          <button class="seg-btn" data-sort="duration">Listening Time</button>
+        </div>
+      </section>
+
+      <main class="grid">
+        <section class="card">
+          <h2>Top Tracks</h2>
+          <ol id="top-tracks" class="rank-list">
+            <li class="empty">No local play events yet.</li>
+          </ol>
+        </section>
+
+        <section class="card">
+          <h2>Top Artists</h2>
+          <ol id="top-artists" class="rank-list">
+            <li class="empty">No local play events yet.</li>
+          </ol>
+        </section>
+
+        <section class="card">
+          <h2>Top Sources</h2>
+          <ol id="top-sources" class="rank-list">
+            <li class="empty">Waiting for Spotify, YouTube, or media apps.</li>
+          </ol>
+        </section>
+
+        <section class="card">
+          <h2>Skip Hall of Shame</h2>
+          <ol id="skip-shame" class="rank-list">
+            <li class="empty">Zero skips recorded. Suspiciously disciplined.</li>
+          </ol>
+        </section>
+      </main>
+
+      <footer class="footer">
+        <span id="notice">100% local · Bound to 127.0.0.1 · Zero telemetry</span>
+      </footer>
+    </div>
+    <script src="app.js"></script>
+  </body>
+</html>

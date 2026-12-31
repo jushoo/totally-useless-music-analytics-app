@@ -1,0 +1,68 @@
+/// Current playback state reported by the operating system media session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackStatus {
+    Playing,
+    Paused,
+    Stopped,
+    Unknown,
+}
+
+/// Raw snapshot captured from a media source (e.g., Windows SMTC).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawMediaSnapshot {
+    pub source_app: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub position_ms: Option<u64>,
+    pub status: PlaybackStatus,
+    pub art_hash: Option<String>,
+}
+
+/// Deduplicated canonical track record stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalTrack {
+    pub id: i64,
+    pub canonical_key: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub art_hash: Option<String>,
+    pub is_ignored: bool,
+    pub merged_into_track_id: Option<i64>,
+}
+
+/// Classification of a finished playback session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayOutcome {
+    Played,
+    Skipped,
+    Partial,
+}
+
+impl PlayOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Played => "played",
+            Self::Skipped => "skipped",
+            Self::Partial => "partial",
+        }
+    }
+}
+
+/// Append-only listening event preserving original raw metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayEvent {
+    pub id: i64,
+    pub track_id: i64,
+    pub source_app: String,
+    pub raw_title: String,
+    pub raw_artist: String,
+    pub raw_album: Option<String>,
+    pub started_at_unix: i64,
+    pub ended_at_unix: i64,
+    pub listened_ms: u64,
+    pub track_duration_ms: Option<u64>,
+    pub outcome: PlayOutcome,
+}

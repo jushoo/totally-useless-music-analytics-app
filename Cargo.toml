@@ -1,0 +1,31 @@
+[package]
+name = "tumaa"
+version = "0.1.0"
+edition = "2024"
+description = "Totally Useless Music Analytics App - local-first desktop music tracker and localhost dashboard."
+
+[dependencies]
+# Planned dependencies by phase (kept empty for the zero-dep initial scaffold):
+#
+# Phase 1 - Windows SMTC watcher, async runtime, SQLite storage, logging:
+# windows = { version = "0.58", features = [
+#   "Foundation",
+#   "Media_Control",
+#   "Storage_Streams",
+# ] }
+# tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+# rusqlite = { version = "0.32", features = ["bundled"] }
+# directories = "5"
+# blake3 = "1"
+# tracing = "0.1"
+# tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+#
+# Phase 2 - Serialization & local HTTP API / embedded static assets:
+# serde = { version = "1", features = ["derive"] }
+# serde_json = "1"
+# axum = "0.7"
+# rust-embed = "8"
+#
+# Phase 3 - System tray daemon & browser launcher:
+# tray-icon = "0.19"
+# open = "5"
