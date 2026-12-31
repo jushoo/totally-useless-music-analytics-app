@@ -203,7 +203,7 @@ async fn security_middleware(
         let site_ok = fetch_site
             .to_str()
             .ok()
-            .is_some_and(|raw| matches!(raw, "same-origin" | "same-site" | "none"));
+            .is_some_and(|raw| matches!(raw, "same-origin" | "none"));
         if !site_ok {
             return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
         }
@@ -276,7 +276,9 @@ fn is_allowed_loopback_host(raw: &str, bound_port: Option<u16>) -> bool {
     match (port, bound_port) {
         (Some(p), Some(expected)) => p == expected,
         (Some(p), None) => p > 0,
-        (None, _) => true,
+        (None, Some(80)) => true,
+        (None, Some(_)) => false,
+        (None, None) => true,
     }
 }
 
@@ -401,7 +403,18 @@ async fn art_handler(
     };
 
     let read_path = path.clone();
-    let bytes = match tokio::task::spawn_blocking(move || std::fs::read(&read_path)).await {
+    let bytes = match tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&read_path)?;
+        if meta.len() > crate::storage::art::MAX_ART_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "art file exceeds max size",
+            ));
+        }
+        std::fs::read(&read_path)
+    })
+    .await
+    {
         Ok(Ok(b)) => b,
         _ => return (StatusCode::NOT_FOUND, "art not found").into_response(),
     };
@@ -801,6 +814,28 @@ mod tests {
             addr,
             "/api/health",
             &[("Sec-Fetch-Site", "cross-site")],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        let (status, _, _) = raw_get_with_headers(
+            addr,
+            "/api/health",
+            &[("Sec-Fetch-Site", "same-site")],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        let (status, _, _) =
+            raw_get_with_headers(addr, "/api/health", &[], Some("127.0.0.1")).await;
+        assert_eq!(status, 403);
+
+        let (status, _, _) = raw_get_with_headers(
+            addr,
+            "/api/health",
+            &[("Origin", "http://localhost")],
             None,
         )
         .await;

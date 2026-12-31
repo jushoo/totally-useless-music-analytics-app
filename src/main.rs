@@ -259,9 +259,9 @@ async fn run_watch(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
                     if let Some(ref s) = filtered_snap {
                         info!(
                             status = ?s.status,
-                            source = %s.source_app,
-                            artist = %s.artist,
-                            title = %s.title,
+                            source = ?s.source_app,
+                            artist = ?s.artist,
+                            title = ?s.title,
                             "media update"
                         );
                     }
@@ -364,9 +364,9 @@ async fn persist_session(
                 track_id = track.id,
                 outcome = event.outcome.as_str(),
                 listened_secs = format_args!("{:.1}", event.listened_ms as f64 / 1000.0),
-                source = %event.source_app,
-                artist = %track.artist,
-                title = %track.title,
+                source = ?event.source_app,
+                artist = ?track.artist,
+                title = ?track.title,
                 "recorded session"
             );
             let _ = events_tx.send(LiveEvent::SessionRecorded {

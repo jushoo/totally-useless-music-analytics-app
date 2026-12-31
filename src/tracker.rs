@@ -640,4 +640,51 @@ mod tests {
         assert!(snapshot_allowed_by_rule(&short_video, Some(&filter_rule)));
         assert!(!snapshot_allowed_by_rule(&long_video, Some(&filter_rule)));
     }
+
+    #[test]
+    fn backfills_late_art_hash_without_overwriting_existing() {
+        let mut tracker = SessionTracker::new(AppConfig::default());
+        let t0 = Instant::now();
+        let hash_play = "a".repeat(64);
+        let hash_pause = "b".repeat(64);
+
+        // Start Playing with no art.
+        tracker.on_snapshot(
+            Some(snap("Spotify.exe", "Attention", "NewJeans", PlaybackStatus::Playing, Some(180_000), Some(0))),
+            t0,
+            100,
+        );
+        assert_eq!(tracker.active_session().unwrap().art_hash, None);
+
+        // Late art arrives while Playing.
+        let mut with_art = snap("Spotify.exe", "Attention", "NewJeans", PlaybackStatus::Playing, Some(180_000), Some(2_000));
+        with_art.art_hash = Some(hash_play.clone());
+        tracker.on_snapshot(Some(with_art), t0 + Duration::from_secs(2), 102);
+        assert_eq!(tracker.active_session().unwrap().art_hash.as_deref(), Some(hash_play.as_str()));
+
+        // Subsequent None must not overwrite existing art_hash.
+        tracker.on_snapshot(
+            Some(snap("Spotify.exe", "Attention", "NewJeans", PlaybackStatus::Playing, Some(180_000), Some(4_000))),
+            t0 + Duration::from_secs(4),
+            104,
+        );
+        assert_eq!(tracker.active_session().unwrap().art_hash.as_deref(), Some(hash_play.as_str()));
+
+        let done = tracker.flush(t0 + Duration::from_secs(35), 135).unwrap();
+        assert_eq!(done.art_hash.as_deref(), Some(hash_play.as_str()));
+
+        // Now verify backfill while Paused.
+        tracker.on_snapshot(
+            Some(snap("Spotify.exe", "Hype Boy", "NewJeans", PlaybackStatus::Playing, Some(179_000), Some(0))),
+            t0 + Duration::from_secs(40),
+            140,
+        );
+        let mut paused_art = snap("Spotify.exe", "Hype Boy", "NewJeans", PlaybackStatus::Paused, Some(179_000), Some(5_000));
+        paused_art.art_hash = Some(hash_pause.clone());
+        tracker.on_snapshot(Some(paused_art), t0 + Duration::from_secs(45), 145);
+        assert_eq!(tracker.active_session().unwrap().art_hash.as_deref(), Some(hash_pause.as_str()));
+
+        let done_paused = tracker.flush(t0 + Duration::from_secs(50), 150).unwrap();
+        assert_eq!(done_paused.art_hash.as_deref(), Some(hash_pause.as_str()));
+    }
 }
