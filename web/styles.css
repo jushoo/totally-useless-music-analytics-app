@@ -717,8 +717,10 @@ body {
   transition: border-color 140ms ease;
 }
 
-.text-input:focus {
+.text-input:focus-visible {
   border-color: var(--text);
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
 }
 
 .search-input {

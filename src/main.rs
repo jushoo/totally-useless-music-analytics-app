@@ -3,29 +3,48 @@
     windows_subsystem = "windows"
 )]
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use tumaa::config::{
-    AppConfig, read_runtime_port, remove_runtime_port, write_runtime_port,
-};
+use tumaa::config::{AppConfig, read_runtime_port, remove_runtime_port, write_runtime_port};
 use tumaa::media::MediaWatcher;
 use tumaa::media::smtc::SmtcWatcher;
 use tumaa::model::PlaybackStatus;
 use tumaa::storage::EventStore;
 use tumaa::storage::art::{ArtCache, DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_FILES};
 use tumaa::storage::sqlite::SqliteStore;
-use tumaa::tracker::{SessionTracker, snapshot_allowed_by_rule};
+use tumaa::tracker::SessionTracker;
 use tumaa::tray::{
     SingleInstanceGuard, SingleInstanceResult, TrayAction, TrayUiProxy, TrayUiUpdate,
     attach_parent_console, format_tooltip, run_windows_tray_loop,
 };
-use tumaa::web::{AppState, ControlCommand, LiveEvent, NowPlayingState, WebServerConfig};
+use tumaa::web::{
+    AppState, ControlCommand, LiveEvent, MAX_CONCURRENT_EXPORTS, MAX_CONCURRENT_REQUESTS,
+    NowPlayingState, WebServerConfig,
+};
+
+struct RuntimePortGuard(PathBuf);
+
+impl Drop for RuntimePortGuard {
+    fn drop(&mut self) {
+        remove_runtime_port(&self.0);
+    }
+}
+
+fn sanitize_cli_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| {
+            !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -131,14 +150,29 @@ fn init_tracing() {
 }
 
 fn open_existing_dashboard(config: &AppConfig) {
-    let port = read_runtime_port(&config.runtime_port_path()).unwrap_or(config.port);
+    let port_path = config.runtime_port_path();
+    let mut found = None;
+    for _ in 0..10 {
+        if let Some(port) = read_runtime_port(&port_path) {
+            found = Some(port);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let Some(port) = found else {
+        warn!(
+            path = %port_path.display(),
+            "TUMAA mutex is held, but runtime.port is missing or invalid; not opening a fallback port"
+        );
+        return;
+    };
     let url = format!("http://127.0.0.1:{port}");
     info!(%url, "TUMAA is already running; opening existing dashboard");
     let _ = open::that(url);
 }
 
 fn run_tray(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let _instance = match SingleInstanceGuard::acquire()? {
+    let _instance = match SingleInstanceGuard::acquire(&config.data_dir)? {
         SingleInstanceResult::Acquired(guard) => guard,
         SingleInstanceResult::AlreadyRunning => {
             open_existing_dashboard(&config);
@@ -148,24 +182,37 @@ fn run_tray(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
 
     let initial_autostart = tumaa::autostart::is_enabled().unwrap_or(false);
     let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (tray_exit_tx, tray_exit_rx) = oneshot::channel::<()>();
+    let mut tray_exit_rx = Some(tray_exit_rx);
     let mut worker_handle: Option<std::thread::JoinHandle<()>> = None;
 
     let tray_result = run_windows_tray_loop(initial_autostart, |tray_rx, ui_proxy| {
         let quit_proxy_thread = ui_proxy.clone();
         let quit_proxy_err = ui_proxy.clone();
         let done_tx_thread = done_tx.clone();
+        let exit_rx = tray_exit_rx.take();
         let cfg = config.clone();
         let spawned = std::thread::Builder::new()
             .name("tumaa-runtime".to_string())
             .spawn(move || {
-                let res = (|| -> Result<(), String> {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let rt = tokio::runtime::Builder::new_multi_thread()
                         .enable_all()
                         .build()
                         .map_err(|e| format!("failed to create Tokio runtime: {e}"))?;
-                    rt.block_on(run_daemon_loop(cfg, Some(tray_rx), Some(ui_proxy), false))
-                        .map_err(|e| e.to_string())
-                })();
+                    rt.block_on(run_daemon_loop(
+                        cfg,
+                        Some(tray_rx),
+                        Some(ui_proxy),
+                        exit_rx,
+                        false,
+                    ))
+                    .map_err(|e| e.to_string())
+                }));
+                let res = match outcome {
+                    Ok(r) => r,
+                    Err(_) => Err("background runtime thread panicked".to_string()),
+                };
                 if res.is_err() {
                     quit_proxy_thread.quit();
                 }
@@ -179,6 +226,10 @@ fn run_tray(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+
+    // Notify runtime if tray loop exited unexpectedly (e.g., GetMessageW error).
+    let _ = tray_exit_tx.send(());
+    drop(done_tx);
 
     if let Some(handle) = worker_handle {
         match done_rx.recv_timeout(Duration::from_secs(5)) {
@@ -200,7 +251,7 @@ fn run_tray(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_watch(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let _instance = match SingleInstanceGuard::acquire()? {
+    let _instance = match SingleInstanceGuard::acquire(&config.data_dir)? {
         SingleInstanceResult::Acquired(guard) => guard,
         SingleInstanceResult::AlreadyRunning => {
             println!("TUMAA is already running. Opening existing dashboard...");
@@ -212,7 +263,7 @@ fn run_watch(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(run_daemon_loop(config, None, None, true))
+    rt.block_on(run_daemon_loop(config, None, None, None, true))
 }
 
 fn run_serve_blocking(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -243,6 +294,8 @@ async fn run_serve(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
         control_tx: None,
         bound_port: Some(bound_addr.port()),
         sse_permits: Arc::new(Semaphore::new(tumaa::web::MAX_SSE_CLIENTS)),
+        export_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_EXPORTS)),
+        request_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
     });
     if bound_addr.port() != config.port {
         warn!(
@@ -271,8 +324,9 @@ async fn run_serve(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> 
 
 async fn run_daemon_loop(
     config: AppConfig,
-    mut tray_rx: Option<mpsc::UnboundedReceiver<TrayAction>>,
+    mut tray_rx: Option<mpsc::Receiver<TrayAction>>,
     tray_ui: Option<TrayUiProxy>,
+    mut tray_exit_rx: Option<oneshot::Receiver<()>>,
     allow_ctrl_c: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db_path = config.db_path();
@@ -282,34 +336,24 @@ async fn run_daemon_loop(
     let art_cache = ArtCache::new(&art_dir);
     let mut tracker = SessionTracker::new(config.clone());
 
-    // Prune oversized album art cache in the background at startup.
-    let prune_cache = art_cache.clone();
-    tokio::task::spawn_blocking(move || match prune_cache.prune(DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_FILES) {
-        Ok(stats) if stats.removed_files > 0 => {
-            info!(
-                removed_files = stats.removed_files,
-                removed_bytes = stats.removed_bytes,
-                remaining_files = stats.remaining_files,
-                remaining_bytes = stats.remaining_bytes,
-                "pruned album art cache"
-            );
-        }
-        Ok(_) => {}
-        Err(err) => warn!("album art cache prune failed: {err}"),
-    });
+    let mut prune_interval = tokio::time::interval(Duration::from_secs(3600));
+    prune_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let tracking_paused = Arc::new(AtomicBool::new(false));
     let (np_tx, np_rx) = watch::channel(None);
     let (events_tx, _ev_rx) = broadcast::channel(64);
-    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlCommand>();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (control_tx, mut control_rx) = mpsc::channel::<ControlCommand>(32);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     let web_cfg = WebServerConfig::from(&config);
     let (listener, bound_addr) = tumaa::web::bind_listener(&web_cfg, !config.port_explicit).await?;
     let bound_port = bound_addr.port();
-    if let Err(err) = write_runtime_port(&runtime_port_path, bound_port) {
-        warn!(path = %runtime_port_path.display(), "failed to write runtime.port: {err}");
-    }
+    let _port_guard = if write_runtime_port(&runtime_port_path, bound_port).is_ok() {
+        Some(RuntimePortGuard(runtime_port_path.clone()))
+    } else {
+        warn!(path = %runtime_port_path.display(), "failed to write runtime.port");
+        None
+    };
 
     let web_state = Arc::new(AppState {
         store: store.clone(),
@@ -321,6 +365,8 @@ async fn run_daemon_loop(
         control_tx: Some(control_tx),
         bound_port: Some(bound_port),
         sse_permits: Arc::new(Semaphore::new(tumaa::web::MAX_SSE_CLIENTS)),
+        export_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_EXPORTS)),
+        request_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
     });
     if bound_port != config.port {
         warn!(
@@ -339,8 +385,7 @@ async fn run_daemon_loop(
         }
     });
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut rx = SmtcWatcher::spawn_stream(art_cache, stop.clone());
+    let mut smtc = SmtcWatcher::spawn_stream(art_cache.clone())?;
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -352,6 +397,7 @@ async fn run_daemon_loop(
 
     let mut last_logged_key: Option<(String, String, String, PlaybackStatus)> = None;
     let mut last_published_key: Option<NowPlayingKey> = None;
+    let mut last_published_pos: Option<(Instant, u64)> = None;
     let mut last_tooltip: Option<String> = None;
 
     let ctrl_c_future = async move {
@@ -369,6 +415,33 @@ async fn run_daemon_loop(
                 info!("Ctrl+C received, shutting down...");
                 break;
             }
+            _ = async {
+                match tray_exit_rx.as_mut() {
+                    Some(rx) => { let _ = rx.await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                info!("tray loop exited, shutting down...");
+                break;
+            }
+            _ = prune_interval.tick() => {
+                let prune_cache = art_cache.clone();
+                tokio::task::spawn_blocking(move || {
+                    match prune_cache.prune(DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_FILES) {
+                        Ok(stats) if stats.removed_files > 0 => {
+                            info!(
+                                removed_files = stats.removed_files,
+                                removed_bytes = stats.removed_bytes,
+                                remaining_files = stats.remaining_files,
+                                remaining_bytes = stats.remaining_bytes,
+                                "pruned album art cache"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => warn!("album art cache prune failed: {err}"),
+                    }
+                });
+            }
             maybe_cmd = control_rx.recv() => {
                 if let Some(ControlCommand::SetPaused(paused)) = maybe_cmd {
                     apply_pause_state(
@@ -380,6 +453,7 @@ async fn run_daemon_loop(
                         &events_tx,
                         &tray_ui,
                         &mut last_published_key,
+                        &mut last_published_pos,
                         &mut last_tooltip,
                     ).await;
                 }
@@ -414,6 +488,7 @@ async fn run_daemon_loop(
                             &events_tx,
                             &tray_ui,
                             &mut last_published_key,
+                            &mut last_published_pos,
                             &mut last_tooltip,
                         ).await;
                         let _ = events_tx.send(LiveEvent::TrackingState { paused: next_paused });
@@ -435,6 +510,12 @@ async fn run_daemon_loop(
                             }
                             Ok(Err(err)) => {
                                 warn!("failed to toggle autostart: {err}");
+                                if let Some(ui) = ui_cl {
+                                    let actual = tokio::task::spawn_blocking(|| {
+                                        tumaa::autostart::is_enabled().unwrap_or(false)
+                                    }).await.unwrap_or(false);
+                                    ui.send(TrayUiUpdate::SetAutostart(actual));
+                                }
                             }
                             Err(err) => {
                                 warn!("autostart worker join failed: {err}");
@@ -447,13 +528,13 @@ async fn run_daemon_loop(
                     }
                 }
             }
-            maybe_snap = rx.recv() => {
+            maybe_snap = smtc.rx.recv() => {
                 let Some(snap) = maybe_snap else {
                     warn!("SMTC watcher channel closed unexpectedly");
                     break;
                 };
 
-                let filtered_snap = match snap {
+                let (filtered_snap, matched_rule) = match snap {
                     Some(s) => {
                         let store_cl = store.clone();
                         let app_name = s.source_app.clone();
@@ -465,24 +546,19 @@ async fn run_daemon_loop(
                         })
                         .await;
                         match rule_res {
-                            Ok(Ok(rule)) => {
-                                if snapshot_allowed_by_rule(&s, rule.as_ref()) {
-                                    Some(s)
-                                } else {
-                                    None
-                                }
-                            }
+                            Ok(Ok(rule)) => (Some(s), rule),
                             Ok(Err(err)) => {
-                                warn!("failed to read source rule for {}: {err}", s.source_app);
-                                Some(s)
+                                // Fail closed: never bypass user privacy/ignore rules on lookup error.
+                                warn!(source = ?s.source_app, "source rule lookup failed (failing closed): {err}");
+                                (None, None)
                             }
                             Err(err) => {
-                                warn!("source rule worker join failed: {err}");
-                                Some(s)
+                                warn!("source rule worker join failed (failing closed): {err}");
+                                (None, None)
                             }
                         }
                     }
-                    None => None,
+                    None => (None, None),
                 };
 
                 let log_key = filtered_snap.as_ref().map(|s| {
@@ -505,7 +581,9 @@ async fn run_daemon_loop(
                 let ts = unix_now();
                 let pos_hint = filtered_snap.as_ref().and_then(|s| s.position_ms);
 
-                if let Some(completed) = tracker.on_snapshot(filtered_snap, now, ts) {
+                if let Some(completed) =
+                    tracker.on_snapshot_with_rule(filtered_snap, matched_rule.as_ref(), now, ts)
+                {
                     persist_session(&store, &events_tx, completed).await;
                 }
 
@@ -523,12 +601,23 @@ async fn run_daemon_loop(
                 });
 
                 let current_key = current_np.as_ref().map(NowPlayingKey::from_state);
-                if current_key != last_published_key {
+                let drifted = match (current_np.as_ref(), last_published_pos) {
+                    (Some(np), Some((prev_at, prev_pos))) if np.status == PlaybackStatus::Playing => {
+                        let expected = prev_pos.saturating_add(now.saturating_duration_since(prev_at).as_millis() as u64);
+                        let actual = np.position_ms.unwrap_or(expected);
+                        actual.abs_diff(expected) > 5_000
+                    }
+                    _ => false,
+                };
+                if current_key != last_published_key || drifted {
                     let _ = np_tx.send(current_np.clone());
                     let _ = events_tx.send(LiveEvent::NowPlaying {
                         state: current_np.clone(),
                     });
                     last_published_key = current_key;
+                    last_published_pos = current_np
+                        .as_ref()
+                        .and_then(|np| np.position_ms.map(|p| (now, p)));
                 }
 
                 let tip = format_tooltip(
@@ -547,11 +636,11 @@ async fn run_daemon_loop(
         }
     }
 
-    stop.store(true, Ordering::Release);
+    smtc.stop_and_join();
     if let Some(completed) = tracker.flush(Instant::now(), unix_now()) {
         persist_session(&store, &events_tx, completed).await;
     }
-    remove_runtime_port(&runtime_port_path);
+    drop(_port_guard);
     let _ = np_tx.send(None);
     let _ = shutdown_tx.send(());
     let _ = web_task.await;
@@ -572,6 +661,7 @@ async fn apply_pause_state(
     events_tx: &broadcast::Sender<LiveEvent>,
     tray_ui: &Option<TrayUiProxy>,
     last_published_key: &mut Option<NowPlayingKey>,
+    last_published_pos: &mut Option<(Instant, u64)>,
     last_tooltip: &mut Option<String>,
 ) {
     tracking_paused.store(paused, Ordering::Release);
@@ -582,8 +672,16 @@ async fn apply_pause_state(
         let _ = np_tx.send(None);
         let _ = events_tx.send(LiveEvent::NowPlaying { state: None });
         *last_published_key = None;
+        *last_published_pos = None;
     }
-    let tip = format_tooltip(paused, None);
+    let active_tip = if paused {
+        None
+    } else {
+        tracker
+            .active_session()
+            .map(|a| (a.raw_artist.as_str(), a.raw_title.as_str()))
+    };
+    let tip = format_tooltip(paused, active_tip);
     if let Some(ui) = tray_ui {
         ui.send(TrayUiUpdate::SetPaused(paused));
         ui.send(TrayUiUpdate::SetTooltip(tip.clone()));
@@ -599,7 +697,6 @@ struct NowPlayingKey {
     album: Option<String>,
     status: PlaybackStatus,
     duration_ms: Option<u64>,
-    position_ms: Option<u64>,
     art_hash: Option<String>,
 }
 
@@ -612,7 +709,6 @@ impl NowPlayingKey {
             album: state.album.clone(),
             status: state.status,
             duration_ms: state.duration_ms,
-            position_ms: state.position_ms,
             art_hash: state.art_hash.clone(),
         }
     }
@@ -692,7 +788,10 @@ fn run_status(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         Ok(Some(s)) => {
             println!(
                 "  Now playing   : {:?} — {} — {} [{}]",
-                s.status, s.artist, s.title, s.source_app
+                s.status,
+                sanitize_cli_text(&s.artist),
+                sanitize_cli_text(&s.title),
+                sanitize_cli_text(&s.source_app)
             );
             if let Some(dur) = s.duration_ms {
                 let pos = s.position_ms.unwrap_or(0);
@@ -728,14 +827,22 @@ fn run_recent(config: AppConfig, limit: usize) -> Result<(), Box<dyn std::error:
     );
     for ev in events {
         let label = match store.get_track(ev.track_id)? {
-            Some(t) => format!("{} — {}", t.artist, t.title),
-            None => format!("{} — {}", ev.raw_artist, ev.raw_title),
+            Some(t) => format!(
+                "{} — {}",
+                sanitize_cli_text(&t.artist),
+                sanitize_cli_text(&t.title)
+            ),
+            None => format!(
+                "{} — {}",
+                sanitize_cli_text(&ev.raw_artist),
+                sanitize_cli_text(&ev.raw_title)
+            ),
         };
         println!(
             "{:<8} {:<10} {:<18} {}",
             ev.outcome.as_str(),
             format_duration(ev.listened_ms),
-            ev.source_app,
+            sanitize_cli_text(&ev.source_app),
             label
         );
     }

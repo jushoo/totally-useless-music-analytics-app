@@ -3,7 +3,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+use tracing::warn;
 
 use crate::analytics::{AnalyticsSummary, LeaderboardQuery, LeaderboardRow, RankBy, RecentPlayRow};
 use crate::model::{
@@ -42,8 +43,12 @@ impl SqliteStore {
 
     fn init(conn: Connection, enable_wal: bool) -> Result<Self, StorageError> {
         if enable_wal {
-            conn.execute_batch("PRAGMA journal_mode = WAL;")
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
                 .map_err(db_err)?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                warn!(journal_mode = %mode, "SQLite WAL mode was not enabled");
+            }
         }
         conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
@@ -60,20 +65,78 @@ impl SqliteStore {
         Ok(Self { conn })
     }
 
-    /// Normalize, upsert the canonical track, and append the completed play event.
+    /// Normalize, upsert the canonical track, and append the completed play event atomically.
     pub fn record_completed_session(
         &mut self,
         session: &CompletedSession,
     ) -> Result<(CanonicalTrack, PlayEvent), StorageError> {
         let normalized = normalize_track(&session.raw_title, &session.raw_artist);
-        let track = self.upsert_track(
-            &normalized,
-            session.raw_album.as_deref(),
-            session.art_hash.as_deref(),
-        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
 
-        let mut event = PlayEvent {
-            id: 0,
+        tx.execute(
+            "INSERT INTO tracks (canonical_key, title, artist, album, art_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(canonical_key) DO UPDATE SET
+               album = COALESCE(tracks.album, excluded.album),
+               art_hash = COALESCE(tracks.art_hash, excluded.art_hash)",
+            params![
+                normalized.canonical_key,
+                normalized.title,
+                normalized.artist,
+                session.raw_album.as_deref(),
+                session.art_hash.as_deref(),
+                unix_now(),
+            ],
+        )
+        .map_err(db_err)?;
+
+        let track = tx
+            .query_row(
+                "SELECT id, canonical_key, title, artist, album, art_hash, is_ignored, merged_into_track_id
+                 FROM tracks
+                 WHERE canonical_key = ?1",
+                params![normalized.canonical_key],
+                row_to_track,
+            )
+            .map_err(db_err)?;
+
+        tx.execute(
+            "INSERT INTO play_events (
+                track_id,
+                source_app,
+                raw_title,
+                raw_artist,
+                raw_album,
+                started_at,
+                ended_at,
+                listened_ms,
+                track_duration_ms,
+                outcome
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                track.id,
+                session.source_app,
+                session.raw_title,
+                session.raw_artist,
+                session.raw_album,
+                session.started_at_unix,
+                session.ended_at_unix,
+                i64::try_from(session.listened_ms).unwrap_or(i64::MAX),
+                session
+                    .track_duration_ms
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                session.outcome.as_str(),
+            ],
+        )
+        .map_err(db_err)?;
+        let event_id = tx.last_insert_rowid();
+        tx.commit().map_err(db_err)?;
+
+        let event = PlayEvent {
+            id: event_id,
             track_id: track.id,
             source_app: session.source_app.clone(),
             raw_title: session.raw_title.clone(),
@@ -85,7 +148,6 @@ impl SqliteStore {
             track_duration_ms: session.track_duration_ms,
             outcome: session.outcome,
         };
-        event.id = self.record_event(&event)?;
         Ok((track, event))
     }
 
@@ -98,12 +160,12 @@ impl SqliteStore {
         Ok(count.max(0) as u64)
     }
 
-    /// Count root canonical tracks (excluding rows merged into another track).
+    /// Count active (non-ignored, unmerged) canonical tracks.
     pub fn count_tracks(&self) -> Result<u64, StorageError> {
         let count: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM tracks WHERE merged_into_track_id IS NULL",
+                "SELECT COUNT(*) FROM tracks WHERE merged_into_track_id IS NULL AND is_ignored = 0",
                 [],
                 |row| row.get(0),
             )
@@ -130,7 +192,7 @@ impl SqliteStore {
         self.get_track(track_id)
     }
 
-    /// List all tracks marked as ignored / "not music".
+    /// List tracks marked as ignored / "not music" (capped at 500 rows).
     pub fn list_ignored_tracks(&self) -> Result<Vec<CanonicalTrack>, StorageError> {
         let mut stmt = self
             .conn
@@ -138,7 +200,8 @@ impl SqliteStore {
                 "SELECT id, canonical_key, title, artist, album, art_hash, is_ignored, merged_into_track_id
                  FROM tracks
                  WHERE is_ignored = 1
-                 ORDER BY LOWER(artist) ASC, LOWER(title) ASC",
+                 ORDER BY LOWER(artist) ASC, LOWER(title) ASC
+                 LIMIT 500",
             )
             .map_err(db_err)?;
         let rows = stmt.query_map([], row_to_track).map_err(db_err)?;
@@ -149,7 +212,7 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// List all manually merged track relationships joined with their resolved target track.
+    /// List manually merged track relationships joined with their resolved target track (capped at 500 rows).
     pub fn list_merged_tracks(&self) -> Result<Vec<MergedTrackRow>, StorageError> {
         let mut stmt = self
             .conn
@@ -157,7 +220,8 @@ impl SqliteStore {
                 "SELECT s.id, s.title, s.artist, t.id, t.title, t.artist
                  FROM tracks s
                  JOIN tracks t ON t.id = s.merged_into_track_id
-                 ORDER BY LOWER(t.artist) ASC, LOWER(t.title) ASC, LOWER(s.title) ASC",
+                 ORDER BY LOWER(t.artist) ASC, LOWER(t.title) ASC, LOWER(s.title) ASC
+                 LIMIT 500",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -238,14 +302,15 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// List all configured source filtering rules ordered by application ID.
+    /// List configured source filtering rules ordered by application ID (capped at 500 rows).
     pub fn list_source_rules(&self) -> Result<Vec<SourceRule>, StorageError> {
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT source_app, mode, max_duration_secs, min_duration_secs
                  FROM source_rules
-                 ORDER BY LOWER(source_app) ASC",
+                 ORDER BY LOWER(source_app) ASC
+                 LIMIT 500",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -258,12 +323,12 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Delete a source filtering rule by application ID.
+    /// Delete a source filtering rule by application ID (case-insensitive).
     pub fn delete_source_rule(&mut self, source_app: &str) -> Result<bool, StorageError> {
         let changed = self
             .conn
             .execute(
-                "DELETE FROM source_rules WHERE source_app = ?1",
+                "DELETE FROM source_rules WHERE LOWER(source_app) = LOWER(?1)",
                 params![source_app],
             )
             .map_err(db_err)?;
@@ -272,7 +337,10 @@ impl SqliteStore {
 
     /// Capture a consistent point-in-time snapshot of all local tables inside a single transaction.
     pub fn export_snapshot(&mut self) -> Result<ExportSnapshot, StorageError> {
-        let tx = self.conn.transaction().map_err(db_err)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
 
         let schema_version: i64 = tx
             .query_row(
@@ -353,13 +421,15 @@ impl SqliteStore {
             .map_err(db_err)
     }
 
-    /// Fetch the filtering rule for `source_app`, if configured.
+    /// Fetch the filtering rule for `source_app` (case-insensitive, preferring exact match).
     pub fn get_source_rule(&self, source_app: &str) -> Result<Option<SourceRule>, StorageError> {
         self.conn
             .query_row(
                 "SELECT source_app, mode, max_duration_secs, min_duration_secs
                  FROM source_rules
-                 WHERE source_app = ?1",
+                 WHERE LOWER(source_app) = LOWER(?1)
+                 ORDER BY CASE WHEN source_app = ?1 THEN 0 ELSE 1 END
+                 LIMIT 1",
                 params![source_app],
                 row_to_source_rule,
             )
@@ -367,26 +437,37 @@ impl SqliteStore {
             .map_err(db_err)
     }
 
-    /// Insert or update a per-application filtering rule.
+    /// Insert or update a per-application filtering rule (coalescing case variants atomically).
     pub fn upsert_source_rule(&mut self, rule: &SourceRule) -> Result<(), StorageError> {
-        self.conn
-            .execute(
-                "INSERT INTO source_rules (source_app, mode, max_duration_secs, min_duration_secs, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(source_app) DO UPDATE SET
-                   mode = excluded.mode,
-                   max_duration_secs = excluded.max_duration_secs,
-                   min_duration_secs = excluded.min_duration_secs,
-                   updated_at = excluded.updated_at",
-                params![
-                    rule.source_app,
-                    rule.mode.as_str(),
-                    rule.max_duration_secs.map(|v| v as i64),
-                    rule.min_duration_secs.map(|v| v as i64),
-                    unix_now(),
-                ],
-            )
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM source_rules WHERE LOWER(source_app) = LOWER(?1) AND source_app != ?1",
+            params![rule.source_app],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO source_rules (source_app, mode, max_duration_secs, min_duration_secs, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(source_app) DO UPDATE SET
+               mode = excluded.mode,
+               max_duration_secs = excluded.max_duration_secs,
+               min_duration_secs = excluded.min_duration_secs,
+               updated_at = excluded.updated_at",
+            params![
+                rule.source_app,
+                rule.mode.as_str(),
+                rule.max_duration_secs
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                rule.min_duration_secs
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                unix_now(),
+            ],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
@@ -405,7 +486,10 @@ impl SqliteStore {
             ));
         }
 
-        let tx = self.conn.transaction().map_err(db_err)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
 
         let source_exists: Option<i64> = tx
             .query_row(
@@ -504,7 +588,7 @@ impl SqliteStore {
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT DISTINCT source_app FROM play_events ORDER BY source_app ASC")
+                .prepare("SELECT DISTINCT source_app FROM play_events ORDER BY source_app ASC LIMIT 200")
                 .map_err(db_err)?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))
@@ -783,8 +867,10 @@ impl EventStore for SqliteStore {
                     event.raw_album,
                     event.started_at_unix,
                     event.ended_at_unix,
-                    event.listened_ms as i64,
-                    event.track_duration_ms.map(|v| v as i64),
+                    i64::try_from(event.listened_ms).unwrap_or(i64::MAX),
+                    event
+                        .track_duration_ms
+                        .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                     event.outcome.as_str(),
                 ],
             )
@@ -1216,17 +1302,18 @@ mod tests {
 
         assert_eq!(store.count_tracks().unwrap(), 3);
 
-        // Ignore / restore round-trip.
+        // Ignore / restore round-trip. Ignored track is excluded from active count_tracks().
         assert_eq!(store.set_track_ignored(999, true).unwrap(), None);
         let updated = store.set_track_ignored(c.id, true).unwrap().unwrap();
         assert!(updated.is_ignored);
+        assert_eq!(store.count_tracks().unwrap(), 2);
         let ignored = store.list_ignored_tracks().unwrap();
         assert_eq!(ignored.len(), 1);
         assert_eq!(ignored[0].id, c.id);
 
         // Merge / list_merged / unmerge round-trip.
         store.merge_tracks(b.id, a.id).unwrap();
-        assert_eq!(store.count_tracks().unwrap(), 2);
+        assert_eq!(store.count_tracks().unwrap(), 1);
         let merged = store.list_merged_tracks().unwrap();
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].source_id, b.id);
@@ -1241,7 +1328,7 @@ mod tests {
         let miss_wildcard = store.list_active_tracks(Some("100X"), 50).unwrap();
         assert!(miss_wildcard.is_empty());
 
-        // Source rules list & delete.
+        // Source rules list & case-insensitive lookup/upsert/delete.
         let r1 = SourceRule {
             source_app: "Spotify.exe".to_string(),
             mode: SourceRuleMode::Track,
@@ -1256,9 +1343,18 @@ mod tests {
         };
         store.upsert_source_rule(&r1).unwrap();
         store.upsert_source_rule(&r2).unwrap();
+        assert_eq!(store.get_source_rule("chrome").unwrap(), Some(r2.clone()));
+
+        let r2_updated = SourceRule {
+            source_app: "chrome".to_string(),
+            mode: SourceRuleMode::Ignore,
+            max_duration_secs: None,
+            min_duration_secs: None,
+        };
+        store.upsert_source_rule(&r2_updated).unwrap();
         let rules = store.list_source_rules().unwrap();
-        assert_eq!(rules, vec![r2.clone(), r1.clone()]);
-        assert!(store.delete_source_rule("Chrome").unwrap());
+        assert_eq!(rules, vec![r2_updated, r1.clone()]);
+        assert!(store.delete_source_rule("CHROME").unwrap());
         assert!(!store.delete_source_rule("Chrome").unwrap());
 
         // Snapshot keeps all 3 raw events and tracks intact.
@@ -1271,10 +1367,11 @@ mod tests {
         assert!(store.unmerge_track(b.id).unwrap());
         assert!(!store.unmerge_track(b.id).unwrap());
         assert!(store.list_merged_tracks().unwrap().is_empty());
-        assert_eq!(store.count_tracks().unwrap(), 3);
+        assert_eq!(store.count_tracks().unwrap(), 2);
 
         let restored = store.set_track_ignored(c.id, false).unwrap().unwrap();
         assert!(!restored.is_ignored);
         assert!(store.list_ignored_tracks().unwrap().is_empty());
+        assert_eq!(store.count_tracks().unwrap(), 3);
     }
 }

@@ -20,10 +20,16 @@ use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
-use tracing::error;
+use tracing::{error, info};
 
 /// Maximum number of concurrent `/api/events/stream` SSE clients.
 pub const MAX_SSE_CLIENTS: usize = 32;
+
+/// Maximum number of concurrent `/api/export` snapshots/serializations.
+pub const MAX_CONCURRENT_EXPORTS: usize = 2;
+
+/// Maximum number of concurrent in-flight HTTP requests.
+pub const MAX_CONCURRENT_REQUESTS: usize = 128;
 
 /// Maximum permitted JSON request body size (64 KiB) for mutation endpoints.
 pub const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
@@ -34,7 +40,10 @@ const MAX_RULE_DURATION_SECS: u64 = 86_400;
 /// Maximum length (chars) for `source_app` rule identifiers.
 const MAX_SOURCE_APP_CHARS: usize = 256;
 
-const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+/// Maximum search query length (chars) for `/api/tracks?q=`.
+const MAX_TRACK_SEARCH_CHARS: usize = 256;
+
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 use crate::analytics::{LeaderboardQuery, RankBy, TimeRange};
 use crate::config::AppConfig;
@@ -120,9 +129,11 @@ pub struct AppState {
     pub tracking_paused: Arc<AtomicBool>,
     pub now_playing_rx: watch::Receiver<Option<NowPlayingState>>,
     pub events_tx: broadcast::Sender<LiveEvent>,
-    pub control_tx: Option<mpsc::UnboundedSender<ControlCommand>>,
+    pub control_tx: Option<mpsc::Sender<ControlCommand>>,
     pub bound_port: Option<u16>,
     pub sse_permits: Arc<Semaphore>,
+    pub export_permits: Arc<Semaphore>,
+    pub request_permits: Arc<Semaphore>,
 }
 
 #[derive(Debug, Serialize)]
@@ -237,7 +248,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/tracks/merge", post(merge_tracks_handler))
         .route("/api/tracks/:id/ignore", post(ignore_track_handler))
         .route("/api/tracks/:id/unmerge", post(unmerge_track_handler))
-        .route("/api/rules", get(list_rules_handler).put(upsert_rule_handler))
+        .route(
+            "/api/rules",
+            get(list_rules_handler)
+                .put(upsert_rule_handler)
+                .delete(delete_rule_query_handler),
+        )
         .route("/api/rules/:source_app", delete(delete_rule_handler))
         .route("/api/control/pause", post(pause_handler))
         .route("/api/export", get(export_handler))
@@ -255,8 +271,17 @@ async fn security_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let Ok(_req_permit) = state.request_permits.clone().try_acquire_owned() else {
+        return with_security_headers(
+            (StatusCode::SERVICE_UNAVAILABLE, "server busy").into_response(),
+        );
+    };
+
     let headers = req.headers();
 
+    if headers.get_all(header::HOST).iter().count() != 1 {
+        return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
+    }
     let host_ok = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -265,6 +290,10 @@ async fn security_middleware(
         return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
     }
 
+    let origin_count = headers.get_all(header::ORIGIN).iter().count();
+    if origin_count > 1 {
+        return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
+    }
     if let Some(origin_val) = headers.get(header::ORIGIN) {
         let origin_ok = origin_val
             .to_str()
@@ -275,6 +304,10 @@ async fn security_middleware(
         }
     }
 
+    let fetch_site_count = headers.get_all("sec-fetch-site").iter().count();
+    if fetch_site_count > 1 {
+        return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
+    }
     if let Some(fetch_site) = headers.get("sec-fetch-site") {
         let site_ok = fetch_site
             .to_str()
@@ -286,7 +319,13 @@ async fn security_middleware(
     }
 
     let method = req.method();
-    if matches!(*method, Method::POST | Method::PUT | Method::DELETE) {
+    if matches!(
+        *method,
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    ) {
+        if headers.get_all("x-tumaa-request").iter().count() != 1 {
+            return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
+        }
         let csrf_ok = headers
             .get("x-tumaa-request")
             .and_then(|v| v.to_str().ok())
@@ -295,7 +334,14 @@ async fn security_middleware(
             return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
         }
 
-        if matches!(*method, Method::POST | Method::PUT) {
+        if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
+            let ct_count = headers.get_all(header::CONTENT_TYPE).iter().count();
+            if ct_count > 1 {
+                return with_security_headers(
+                    (StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected application/json")
+                        .into_response(),
+                );
+            }
             let content_type = headers.get(header::CONTENT_TYPE);
             let has_non_zero_length = headers
                 .get(header::CONTENT_LENGTH)
@@ -338,37 +384,45 @@ fn with_security_headers(mut resp: Response) -> Response {
         HeaderValue::from_static("same-origin"),
     );
     headers.insert(
+        "cross-origin-opener-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        "permissions-policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(CSP_HEADER),
     );
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     resp
+}
+
+fn parse_strict_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match raw.parse::<u16>() {
+        Ok(p) if p > 0 => Some(p),
+        _ => None,
+    }
 }
 
 fn is_allowed_loopback_host(raw: &str, bound_port: Option<u16>) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('@') {
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed.starts_with('[')
+    {
         return false;
     }
 
-    let (host, port) = if let Some(rest) = trimmed.strip_prefix('[') {
-        let Some((ipv6, after)) = rest.split_once(']') else {
-            return false;
-        };
-        if ipv6 != "::1" {
-            return false;
-        }
-        if after.is_empty() {
-            (ipv6, None)
-        } else if let Some(port_str) = after.strip_prefix(':') {
-            let Ok(p) = port_str.parse::<u16>() else {
-                return false;
-            };
-            (ipv6, Some(p))
-        } else {
-            return false;
-        }
-    } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
-        let Ok(p) = port_str.parse::<u16>() else {
+    let (host, port) = if let Some((h, port_str)) = trimmed.rsplit_once(':') {
+        let Some(p) = parse_strict_port(port_str) else {
             return false;
         };
         (h, Some(p))
@@ -376,9 +430,8 @@ fn is_allowed_loopback_host(raw: &str, bound_port: Option<u16>) -> bool {
         (trimmed, None)
     };
 
-    let host_ok = host.eq_ignore_ascii_case("127.0.0.1")
-        || host.eq_ignore_ascii_case("localhost")
-        || host == "::1";
+    // Server binds strictly to IPv4 127.0.0.1; reject ::1 and arbitrary hosts.
+    let host_ok = host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost");
     if !host_ok {
         return false;
     }
@@ -508,34 +561,28 @@ async fn art_handler(
         return (StatusCode::BAD_REQUEST, "invalid art hash").into_response();
     }
 
-    let Some(path) = state.art_cache.find_path(&hash) else {
-        return (StatusCode::NOT_FOUND, "art not found").into_response();
-    };
+    let cache = state.art_cache.clone();
+    let res = tokio::task::spawn_blocking(move || cache.read_validated_bytes(&hash)).await;
 
-    let read_path = path.clone();
-    let bytes = match tokio::task::spawn_blocking(move || {
-        let meta = std::fs::metadata(&read_path)?;
-        if meta.len() > crate::storage::art::MAX_ART_BYTES as u64 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "art file exceeds max size",
-            ));
+    let (mime, bytes) = match res {
+        Ok(Ok(Some(pair))) => pair,
+        Ok(Ok(None)) => return (StatusCode::NOT_FOUND, "art not found").into_response(),
+        Ok(Err(err)) => {
+            error!("art read failed: {err}");
+            return (StatusCode::NOT_FOUND, "art not found").into_response();
         }
-        std::fs::read(&read_path)
-    })
-    .await
-    {
-        Ok(Ok(b)) => b,
-        _ => return (StatusCode::NOT_FOUND, "art not found").into_response(),
+        Err(err) => {
+            error!("art read join failed: {err}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
     };
 
-    let mime = content_type_for_art(&path);
     let mut resp = Response::new(axum::body::Body::from(bytes));
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
     );
     resp
 }
@@ -592,6 +639,8 @@ async fn events_stream_handler(State(state): State<Arc<AppState>>) -> Response {
             .into_response();
     };
 
+    // Subscribe BEFORE reading initial state so updates published between the two aren't missed.
+    let rx = state.events_tx.subscribe();
     let initial_np = LiveEvent::NowPlaying {
         state: state.now_playing_rx.borrow().clone(),
     };
@@ -603,7 +652,7 @@ async fn events_stream_handler(State(state): State<Arc<AppState>>) -> Response {
         Ok::<Event, Infallible>(encode_sse_event(&initial_pause)),
     ]);
 
-    let updates = BroadcastStream::new(state.events_tx.subscribe()).filter_map(move |msg| {
+    let updates = BroadcastStream::new(rx).filter_map(move |msg| {
         let _keep_alive = &permit;
         match msg {
             Ok(ev) => Some(Ok::<Event, Infallible>(encode_sse_event(&ev))),
@@ -687,7 +736,9 @@ async fn list_tracks_handler(
     Query(params): Query<TracksParams>,
 ) -> Response {
     let limit = params.limit.unwrap_or(100).clamp(1, 500);
-    let search = params.q;
+    let search: Option<String> = params
+        .q
+        .map(|s| s.chars().take(MAX_TRACK_SEARCH_CHARS).collect());
     let store = state.store.clone();
 
     let res = tokio::task::spawn_blocking(move || {
@@ -731,6 +782,7 @@ async fn ignore_track_handler(
 
     match res {
         Ok(Ok(Some(track))) => {
+            info!(track_id, ignored, "updated track ignore flag");
             let _ = state.events_tx.send(LiveEvent::LibraryChanged);
             Json(track).into_response()
         }
@@ -784,6 +836,11 @@ async fn merge_tracks_handler(
 
     match res {
         Ok(Ok(())) => {
+            info!(
+                source_track_id = body.source_track_id,
+                target_track_id = body.target_track_id,
+                "merged tracks"
+            );
             let _ = state.events_tx.send(LiveEvent::LibraryChanged);
             Json(OkResponse { ok: true }).into_response()
         }
@@ -815,6 +872,7 @@ async fn unmerge_track_handler(
 
     match res {
         Ok(Ok(true)) => {
+            info!(track_id, "unmerged track");
             let _ = state.events_tx.send(LiveEvent::LibraryChanged);
             Json(OkResponse { ok: true }).into_response()
         }
@@ -884,10 +942,18 @@ fn validate_source_app(raw: &str) -> Result<String, &'static str> {
     if trimmed.chars().count() > MAX_SOURCE_APP_CHARS {
         return Err("source_app exceeds maximum length");
     }
-    if trimmed.chars().any(char::is_control) {
-        return Err("source_app must not contain control characters");
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+    {
+        return Err("source_app must not contain control or bidi characters");
     }
     Ok(trimmed.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteRuleQuery {
+    source_app: String,
 }
 
 async fn upsert_rule_handler(
@@ -940,6 +1006,13 @@ async fn upsert_rule_handler(
 
     match res {
         Ok(Ok(())) => {
+            info!(
+                source_app = ?rule.source_app,
+                mode = rule.mode.as_str(),
+                min_duration_secs = ?rule.min_duration_secs,
+                max_duration_secs = ?rule.max_duration_secs,
+                "saved source rule"
+            );
             let _ = state.events_tx.send(LiveEvent::LibraryChanged);
             Json(rule).into_response()
         }
@@ -954,15 +1027,27 @@ async fn upsert_rule_handler(
     }
 }
 
+async fn delete_rule_query_handler(
+    Query(query): Query<DeleteRuleQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    delete_rule_inner(&query.source_app, state).await
+}
+
 async fn delete_rule_handler(
     AxumPath(raw_source_app): AxumPath<String>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let source_app = match validate_source_app(&raw_source_app) {
+    delete_rule_inner(&raw_source_app, state).await
+}
+
+async fn delete_rule_inner(raw_source_app: &str, state: Arc<AppState>) -> Response {
+    let source_app = match validate_source_app(raw_source_app) {
         Ok(s) => s,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
 
+    let audit_app = source_app.clone();
     let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
         let mut guard = store
@@ -974,6 +1059,7 @@ async fn delete_rule_handler(
 
     match res {
         Ok(Ok(true)) => {
+            info!(source_app = ?audit_app, "deleted source rule");
             let _ = state.events_tx.send(LiveEvent::LibraryChanged);
             Json(OkResponse { ok: true }).into_response()
         }
@@ -993,12 +1079,30 @@ async fn pause_handler(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PauseRequest>,
 ) -> Response {
+    let Some(tx) = &state.control_tx else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tracking control unavailable in serve mode",
+        )
+            .into_response();
+    };
+    match tx.try_send(ControlCommand::SetPaused(body.paused)) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            return (StatusCode::TOO_MANY_REQUESTS, "control queue busy").into_response();
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tracking control channel closed",
+            )
+                .into_response();
+        }
+    }
     state
         .tracking_paused
         .store(body.paused, Ordering::Release);
-    if let Some(tx) = &state.control_tx {
-        let _ = tx.send(ControlCommand::SetPaused(body.paused));
-    }
+    info!(paused = body.paused, "tracking pause state updated via HTTP");
     let _ = state
         .events_tx
         .send(LiveEvent::TrackingState { paused: body.paused });
@@ -1012,6 +1116,11 @@ async fn export_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<ExportParams>,
 ) -> Response {
+    let Ok(_permit) = state.export_permits.clone().try_acquire_owned() else {
+        return (StatusCode::TOO_MANY_REQUESTS, "another export is already running")
+            .into_response();
+    };
+
     let format = params
         .format
         .as_deref()
@@ -1042,6 +1151,14 @@ async fn export_handler(
             return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
         }
     };
+
+    info!(
+        format = %format,
+        tracks = snapshot.tracks.len(),
+        events = snapshot.play_events.len(),
+        rules = snapshot.source_rules.len(),
+        "exporting local listening history"
+    );
 
     let date_stamp = format_utc_yyyymmdd(snapshot.exported_at_unix);
     let (body, content_type, ext) = if format == "csv" {
@@ -1077,7 +1194,8 @@ async fn export_handler(
 fn snapshot_to_csv(snapshot: &ExportSnapshot) -> String {
     let tracks_by_id: HashMap<i64, &CanonicalTrack> =
         snapshot.tracks.iter().map(|t| (t.id, t)).collect();
-    let mut out = String::from(
+    let mut out = String::with_capacity(256 + snapshot.play_events.len() * 160);
+    out.push_str(
         "event_id,track_id,canonical_title,canonical_artist,canonical_album,is_ignored,merged_into_track_id,source_app,raw_title,raw_artist,raw_album,started_at_unix,ended_at_unix,listened_ms,track_duration_ms,outcome\r\n",
     );
 
@@ -1142,10 +1260,16 @@ fn snapshot_to_csv(snapshot: &ExportSnapshot) -> String {
     out
 }
 
-/// Pure-Rust RFC 4180 CSV field encoder with optional spreadsheet formula-injection neutralization.
+/// Pure-Rust RFC 4180 CSV field encoder with spreadsheet formula-injection neutralization.
 fn write_csv_field(out: &mut String, raw: &str, sanitize_formula: bool) {
-    let needs_prefix =
-        sanitize_formula && raw.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    let trimmed_formula = raw
+        .trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}')
+        })
+        .starts_with(['=', '+', '-', '@']);
+    let needs_prefix = sanitize_formula
+        && (raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n', '\x0b', '\x0c'])
+            || trimmed_formula);
     let needs_quotes = raw.contains([',', '"', '\n', '\r']);
 
     if !needs_prefix && !needs_quotes {
@@ -1244,20 +1368,6 @@ fn content_type_for_path(path: &str) -> &'static str {
     }
 }
 
-fn content_type_for_art(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        _ => "application/octet-stream",
-    }
-}
-
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1286,10 +1396,26 @@ mod tests {
         art_cache: ArtCache,
         sse_limit: usize,
     ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        spawn_test_server_opts(store, art_cache, sse_limit, MAX_CONCURRENT_EXPORTS, true).await
+    }
+
+    async fn spawn_test_server_opts(
+        store: SqliteStore,
+        art_cache: ArtCache,
+        sse_limit: usize,
+        export_limit: usize,
+        with_control: bool,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (_np_tx, np_rx) = watch::channel(None);
         let (ev_tx, _ev_rx) = broadcast::channel(16);
+        let (control_tx, control_rx) = if with_control {
+            let (tx, rx) = mpsc::channel(16);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let state = Arc::new(AppState {
             store: Arc::new(Mutex::new(store)),
             art_cache,
@@ -1297,15 +1423,18 @@ mod tests {
             tracking_paused: Arc::new(AtomicBool::new(false)),
             now_playing_rx: np_rx,
             events_tx: ev_tx,
-            control_tx: None,
+            control_tx,
             bound_port: Some(addr.port()),
             sse_permits: Arc::new(Semaphore::new(sse_limit)),
+            export_permits: Arc::new(Semaphore::new(export_limit)),
+            request_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
         });
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let router = build_router(state);
 
         tokio::spawn(async move {
+            let _keep_control_rx = control_rx;
             let _ = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
@@ -1795,6 +1924,8 @@ mod tests {
             ("=CMD()|\"a,b\"\nline2", "+1Artist"),
             ("-1Track", "@SUM(A1)"),
             ("\tTabTitle", "\rCrArtist"),
+            (" =LeadingSpace", "\n=LeadingNl"),
+            ("\u{feff}=BomFormula", "NormalArtist"),
         ];
         for (idx, (title, artist)) in payloads.iter().enumerate() {
             store
@@ -1822,7 +1953,7 @@ mod tests {
         assert_eq!(s, 200);
         assert!(headers.to_ascii_lowercase().contains("attachment; filename=\"tumaa-export-"));
         let parsed: ExportSnapshot = serde_json::from_slice(&body).unwrap();
-        assert_eq!(parsed.play_events.len(), 3);
+        assert_eq!(parsed.play_events.len(), 5);
 
         let (s, headers, body) = raw_get(addr, "/api/export?format=csv").await;
         assert_eq!(s, 200);
@@ -1834,6 +1965,102 @@ mod tests {
         assert!(csv.contains("'@SUM(A1)"));
         assert!(csv.contains("'\tTabTitle"));
         assert!(csv.contains("\"'\rCrArtist\""));
+        assert!(csv.contains("' =LeadingSpace"));
+        assert!(csv.contains("\"'\n=LeadingNl\""));
+        assert!(csv.contains("'\u{feff}=BomFormula"));
+
+        let _ = shutdown.send(());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hardens_duplicate_headers_host_parsing_cache_control_pause_export_cap_and_rule_query() {
+        let dir = unique_temp_dir("hardening");
+        let art_cache = ArtCache::new(&dir);
+        let png = b"\x89PNG\r\n\x1a\nhard-art";
+        let hash = art_cache.store_bytes(png).unwrap().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (addr, shutdown) = spawn_test_server_opts(store, art_cache, 2, 0, false).await;
+
+        // Cache-Control headers on API vs /art/:hash.
+        let (s, hdrs, _) = raw_get(addr, "/api/health").await;
+        assert_eq!(s, 200);
+        let lower = hdrs.to_ascii_lowercase();
+        assert!(lower.contains("cache-control: no-store"));
+        assert!(lower.contains("cross-origin-opener-policy: same-origin"));
+        assert!(lower.contains("permissions-policy:"));
+        assert!(lower.contains("form-action 'self'"));
+
+        let (s, hdrs, _) = raw_get(addr, &format!("/art/{hash}")).await;
+        assert_eq!(s, 200);
+        assert!(hdrs.to_ascii_lowercase().contains("cache-control: private, max-age=31536000, immutable"));
+
+        // Export semaphore cap returns 429 when saturated.
+        let (s, _, _) = raw_get(addr, "/api/export?format=json").await;
+        assert_eq!(s, 429);
+
+        // Pause returns 503 when control_tx is unavailable (serve mode).
+        let (s, _, _) = raw_request(
+            addr,
+            "POST",
+            "/api/control/pause",
+            &[("X-Tumaa-Request", "1"), ("Content-Type", "application/json")],
+            Some(br#"{"paused":true}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 503);
+
+        // Strict host parsing rejects [::1] and +port syntax.
+        let (s, _, _) =
+            raw_get_with_headers(addr, "/api/health", &[], Some(&format!("[::1]:{}", addr.port()))).await;
+        assert_eq!(s, 403);
+        let (s, _, _) =
+            raw_get_with_headers(addr, "/api/health", &[], Some(&format!("127.0.0.1:+{}", addr.port()))).await;
+        assert_eq!(s, 403);
+
+        // Duplicate Origin / X-Tumaa-Request rejected.
+        let valid_origin = format!("http://127.0.0.1:{}", addr.port());
+        let (s, _, _) = raw_get_with_headers(
+            addr,
+            "/api/health",
+            &[("Origin", &valid_origin), ("Origin", &valid_origin)],
+            None,
+        )
+        .await;
+        assert_eq!(s, 403);
+        let (s, _, _) = raw_request(
+            addr,
+            "DELETE",
+            "/api/rules?source_app=foo%2Fbar",
+            &[("X-Tumaa-Request", "1"), ("X-Tumaa-Request", "1")],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 403);
+
+        // Query-based DELETE handles source_app values containing `/`.
+        let (s, _, _) = raw_request(
+            addr,
+            "PUT",
+            "/api/rules",
+            &[("X-Tumaa-Request", "1"), ("Content-Type", "application/json")],
+            Some(br#"{"source_app":"foo/bar","mode":"ignore"}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, _, _) = raw_request(
+            addr,
+            "DELETE",
+            "/api/rules?source_app=foo%2Fbar",
+            &[("X-Tumaa-Request", "1")],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
 
         let _ = shutdown.send(());
         let _ = std::fs::remove_dir_all(&dir);

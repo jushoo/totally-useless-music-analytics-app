@@ -1,7 +1,16 @@
 use std::fmt;
+use std::path::Path;
 
 /// Maximum notification-area tooltip length on Windows (UTF-16 code units).
 pub const MAX_TOOLTIP_UTF16_LEN: usize = 127;
+
+/// Derive a deterministic per-session Windows mutex name scoped to `data_dir`.
+pub fn mutex_name_for_data_dir(data_dir: &Path) -> String {
+    let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let normalized = canonical.to_string_lossy().to_ascii_lowercase();
+    let hash = blake3::hash(normalized.as_bytes()).to_hex();
+    format!("Local\\TUMAA-SingleInstance-{}", &hash[..16])
+}
 
 /// Actions triggered from the Windows system tray icon or context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +76,12 @@ pub fn format_tooltip(paused: bool, now_playing: Option<(&str, &str)>) -> String
 }
 
 fn strip_control_chars(input: &str) -> String {
-    input.chars().filter(|c| !c.is_control()).collect()
+    input
+        .chars()
+        .filter(|&c| {
+            !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
 }
 
 fn truncate_utf16(input: &str, max_units: usize) -> String {
@@ -140,9 +154,11 @@ pub fn generate_vinyl_icon_rgba() -> (Vec<u8>, u32, u32) {
 #[derive(Debug, Clone)]
 pub struct TrayUiProxy {
     #[cfg(target_os = "windows")]
-    ui_tx: std::sync::mpsc::Sender<TrayUiUpdate>,
+    ui_tx: std::sync::mpsc::SyncSender<TrayUiUpdate>,
     #[cfg(target_os = "windows")]
     main_thread_id: u32,
+    #[cfg(target_os = "windows")]
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TrayUiProxy {
@@ -163,8 +179,8 @@ pub struct SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
-    pub fn acquire() -> Result<SingleInstanceResult, TrayError> {
-        platform::acquire_single_instance()
+    pub fn acquire(data_dir: &Path) -> Result<SingleInstanceResult, TrayError> {
+        platform::acquire_single_instance(data_dir)
     }
 }
 
@@ -193,18 +209,20 @@ pub fn attach_parent_console() {
 /// are ready so the caller can spawn the background Tokio runtime safely.
 pub fn run_windows_tray_loop<F>(initial_autostart: bool, on_ready: F) -> Result<(), TrayError>
 where
-    F: FnOnce(tokio::sync::mpsc::UnboundedReceiver<TrayAction>, TrayUiProxy),
+    F: FnOnce(tokio::sync::mpsc::Receiver<TrayAction>, TrayUiProxy),
 {
     platform::run_tray_loop(initial_autostart, on_ready)
 }
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use std::sync::Mutex;
-    use std::sync::mpsc as std_mpsc;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc as std_mpsc};
     use std::time::{Duration, Instant};
 
     use tokio::sync::mpsc as tokio_mpsc;
+    use tray_icon::TrayIcon;
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use windows::Win32::Foundation::{
@@ -224,12 +242,20 @@ mod platform {
 
     use super::{
         SingleInstanceGuard, SingleInstanceResult, TrayAction, TrayError, TrayUiProxy,
-        TrayUiUpdate, generate_vinyl_icon_rgba,
+        TrayUiUpdate, generate_vinyl_icon_rgba, mutex_name_for_data_dir,
     };
 
-    const SINGLE_INSTANCE_MUTEX: &str = "Local\\TUMAA-SingleInstance-Mutex";
     const WM_TUMAA_UI_UPDATE: u32 = WM_APP + 1;
     const LEFT_CLICK_DEBOUNCE: Duration = Duration::from_millis(500);
+    const CHANNEL_CAP: usize = 64;
+
+    struct AliveGuard(Arc<AtomicBool>);
+
+    impl Drop for AliveGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
 
     struct StaComGuard(bool);
 
@@ -259,8 +285,9 @@ mod platform {
         }
     }
 
-    pub fn acquire_single_instance() -> Result<SingleInstanceResult, TrayError> {
-        let name: Vec<u16> = SINGLE_INSTANCE_MUTEX
+    pub fn acquire_single_instance(data_dir: &Path) -> Result<SingleInstanceResult, TrayError> {
+        let mutex_name = mutex_name_for_data_dir(data_dir);
+        let name: Vec<u16> = mutex_name
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -294,9 +321,12 @@ mod platform {
     }
 
     pub fn send_ui_update(proxy: &TrayUiProxy, update: TrayUiUpdate) {
-        if proxy.ui_tx.send(update).is_ok() {
-            // SAFETY: `main_thread_id` belongs to the live tray message-loop thread whose queue
-            // was initialized via PeekMessageW before `proxy` was handed out.
+        if !proxy.alive.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = proxy.ui_tx.try_send(update);
+        if proxy.alive.load(Ordering::Acquire) {
+            // SAFETY: `main_thread_id` is guarded by `alive` and its queue was created via PeekMessageW.
             unsafe {
                 let _ = PostThreadMessageW(
                     proxy.main_thread_id,
@@ -309,15 +339,43 @@ mod platform {
     }
 
     pub fn post_quit(proxy: &TrayUiProxy) {
-        // SAFETY: Posts WM_QUIT to exit the GetMessageW loop cleanly.
-        unsafe {
-            let _ = PostThreadMessageW(proxy.main_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        if proxy.alive.load(Ordering::Acquire) {
+            // SAFETY: Posts WM_QUIT to exit the live GetMessageW loop cleanly.
+            unsafe {
+                let _ = PostThreadMessageW(proxy.main_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn drain_ui_updates(
+        ui_rx: &std_mpsc::Receiver<TrayUiUpdate>,
+        pause_item: &MenuItem,
+        autostart_item: &CheckMenuItem,
+        tray_icon: &TrayIcon,
+    ) {
+        while let Ok(update) = ui_rx.try_recv() {
+            match update {
+                TrayUiUpdate::SetPaused(paused) => {
+                    let label = if paused {
+                        "Resume Tracking"
+                    } else {
+                        "Pause Tracking"
+                    };
+                    pause_item.set_text(label);
+                }
+                TrayUiUpdate::SetAutostart(enabled) => {
+                    autostart_item.set_checked(enabled);
+                }
+                TrayUiUpdate::SetTooltip(text) => {
+                    let _ = tray_icon.set_tooltip(Some(text));
+                }
+            }
         }
     }
 
     pub fn run_tray_loop<F>(initial_autostart: bool, on_ready: F) -> Result<(), TrayError>
     where
-        F: FnOnce(tokio_mpsc::UnboundedReceiver<TrayAction>, TrayUiProxy),
+        F: FnOnce(tokio_mpsc::Receiver<TrayAction>, TrayUiProxy),
     {
         let _com = StaComGuard::init()?;
 
@@ -329,6 +387,8 @@ mod platform {
         }
         // SAFETY: Always safe to query current thread ID.
         let main_thread_id = unsafe { GetCurrentThreadId() };
+        let alive = Arc::new(AtomicBool::new(true));
+        let _alive_guard = AliveGuard(alive.clone());
 
         let (rgba, width, height) = generate_vinyl_icon_rgba();
         let icon = Icon::from_rgba(rgba, width, height)
@@ -364,10 +424,11 @@ mod platform {
             .build()
             .map_err(|e| TrayError::Platform(format!("TrayIconBuilder::build failed: {e}")))?;
 
-        let (action_tx, action_rx) = tokio_mpsc::unbounded_channel();
-        let (ui_tx, ui_rx) = std_mpsc::channel();
+        let (action_tx, action_rx) = tokio_mpsc::channel(CHANNEL_CAP);
+        let (ui_tx, ui_rx) = std_mpsc::sync_channel(CHANNEL_CAP);
 
         let menu_tx = action_tx.clone();
+        let quit_alive = alive.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             let action = if event.id == open_id {
                 Some(TrayAction::OpenDashboard)
@@ -381,7 +442,17 @@ mod platform {
                 None
             };
             if let Some(act) = action {
-                let _ = menu_tx.send(act);
+                let res = menu_tx.try_send(act);
+                if matches!(res, Err(tokio_mpsc::error::TrySendError::Closed(_)))
+                    && act == TrayAction::Quit
+                    && quit_alive.load(Ordering::Acquire)
+                {
+                    // Runtime already exited/panicked: post WM_QUIT directly so icon never zombies.
+                    // SAFETY: Guarded by `quit_alive`.
+                    unsafe {
+                        let _ = PostThreadMessageW(main_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
             }
         }));
 
@@ -400,7 +471,7 @@ mod platform {
                     .is_none_or(|prev| now.saturating_duration_since(prev) >= LEFT_CLICK_DEBOUNCE);
                 if should_open {
                     *guard = Some(now);
-                    let _ = icon_tx.send(TrayAction::OpenDashboard);
+                    let _ = icon_tx.try_send(TrayAction::OpenDashboard);
                 }
             }
         }));
@@ -408,56 +479,55 @@ mod platform {
         let proxy = TrayUiProxy {
             ui_tx,
             main_thread_id,
+            alive,
         };
         on_ready(action_rx, proxy);
 
+        let mut loop_err = None;
         // SAFETY: Standard Win32 message loop; GetMessageW returns >0 for messages,
         // 0 for WM_QUIT, and -1 on error.
         loop {
             let res = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
-            if res.0 <= 0 {
+            if res.0 == 0 {
+                break;
+            }
+            if res.0 < 0 {
+                loop_err = Some(TrayError::Platform("GetMessageW failed".to_string()));
                 break;
             }
             if msg.message == WM_TUMAA_UI_UPDATE {
-                while let Ok(update) = ui_rx.try_recv() {
-                    match update {
-                        TrayUiUpdate::SetPaused(paused) => {
-                            let label = if paused {
-                                "Resume Tracking"
-                            } else {
-                                "Pause Tracking"
-                            };
-                            pause_item.set_text(label);
-                        }
-                        TrayUiUpdate::SetAutostart(enabled) => {
-                            autostart_item.set_checked(enabled);
-                        }
-                        TrayUiUpdate::SetTooltip(text) => {
-                            let _ = tray_icon.set_tooltip(Some(text));
-                        }
-                    }
-                }
+                drain_ui_updates(&ui_rx, &pause_item, &autostart_item, &tray_icon);
             } else {
                 // SAFETY: Dispatches message retrieved by GetMessageW on this thread.
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                // Drain any updates queued while a modal loop (e.g., TrackPopupMenu) ran.
+                drain_ui_updates(&ui_rx, &pause_item, &autostart_item, &tray_icon);
             }
         }
 
+        MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+        TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
         drop(tray_icon);
-        Ok(())
+
+        if let Some(err) = loop_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
+    use std::path::Path;
     use tokio::sync::mpsc as tokio_mpsc;
 
     use super::{SingleInstanceGuard, SingleInstanceResult, TrayAction, TrayError, TrayUiProxy, TrayUiUpdate};
 
-    pub fn acquire_single_instance() -> Result<SingleInstanceResult, TrayError> {
+    pub fn acquire_single_instance(_data_dir: &Path) -> Result<SingleInstanceResult, TrayError> {
         Ok(SingleInstanceResult::Acquired(SingleInstanceGuard {}))
     }
 
@@ -469,7 +539,7 @@ mod platform {
 
     pub fn run_tray_loop<F>(_initial_autostart: bool, _on_ready: F) -> Result<(), TrayError>
     where
-        F: FnOnce(tokio_mpsc::UnboundedReceiver<TrayAction>, TrayUiProxy),
+        F: FnOnce(tokio_mpsc::Receiver<TrayAction>, TrayUiProxy),
     {
         Err(TrayError::Unsupported)
     }
@@ -484,13 +554,18 @@ mod tests {
         assert_eq!(format_tooltip(true, Some(("Artist", "Song"))), "TUMAA — Paused");
         assert_eq!(format_tooltip(false, None), "TUMAA — Tracking");
         assert_eq!(
-            format_tooltip(false, Some(("New\nJeans", "Att\tention\0"))),
+            format_tooltip(false, Some(("New\nJeans", "Att\tention\0\u{202E}"))),
             "TUMAA — NewJeans – Attention"
         );
         assert_eq!(
             format_tooltip(false, Some(("", "Solo Track"))),
             "TUMAA — Solo Track"
         );
+
+        let m1 = mutex_name_for_data_dir(Path::new(r"C:\Data\One"));
+        let m2 = mutex_name_for_data_dir(Path::new(r"C:\Data\Two"));
+        assert!(m1.starts_with("Local\\TUMAA-SingleInstance-"));
+        assert_ne!(m1, m2);
 
         let long_emoji = "🎵".repeat(100);
         let tip = format_tooltip(false, Some(("Artist", &long_emoji)));

@@ -99,17 +99,17 @@
 
       <section class="controls" aria-label="Filters">
         <div class="segmented" role="group" aria-label="Time range">
-          <button class="seg-btn" data-range="today" type="button">Today</button>
-          <button class="seg-btn active" data-range="7d" type="button">7D</button>
-          <button class="seg-btn" data-range="30d" type="button">30D</button>
-          <button class="seg-btn" data-range="all" type="button">All</button>
+          <button class="seg-btn" data-range="today" aria-pressed="false" type="button">Today</button>
+          <button class="seg-btn active" data-range="7d" aria-pressed="true" type="button">7D</button>
+          <button class="seg-btn" data-range="30d" aria-pressed="false" type="button">30D</button>
+          <button class="seg-btn" data-range="all" aria-pressed="false" type="button">All</button>
         </div>
 
         <div class="controls-right">
           <div id="source-filters" class="source-pills" role="group" aria-label="Source filter"></div>
           <div class="segmented" role="group" aria-label="Sort by">
-            <button class="seg-btn active" data-sort="plays" type="button">Plays</button>
-            <button class="seg-btn" data-sort="duration" type="button">Time</button>
+            <button class="seg-btn active" data-sort="plays" aria-pressed="true" type="button">Plays</button>
+            <button class="seg-btn" data-sort="duration" aria-pressed="false" type="button">Time</button>
           </div>
         </div>
       </section>
@@ -184,23 +184,23 @@
 
         <div class="modal-tabs-row">
           <div class="segmented" role="tablist" aria-label="Manage sections">
-            <button class="seg-btn active" data-manage-tab="sources" role="tab" aria-selected="true" type="button">Sources</button>
-            <button class="seg-btn" data-manage-tab="hygiene" role="tab" aria-selected="false" type="button">Hidden &amp; Merged</button>
-            <button class="seg-btn" data-manage-tab="export" role="tab" aria-selected="false" type="button">Data &amp; Export</button>
+            <button id="tab-btn-sources" class="seg-btn active" data-manage-tab="sources" role="tab" aria-selected="true" aria-controls="manage-tab-sources" tabindex="0" type="button">Sources</button>
+            <button id="tab-btn-hygiene" class="seg-btn" data-manage-tab="hygiene" role="tab" aria-selected="false" aria-controls="manage-tab-hygiene" tabindex="-1" type="button">Hidden &amp; Merged</button>
+            <button id="tab-btn-export" class="seg-btn" data-manage-tab="export" role="tab" aria-selected="false" aria-controls="manage-tab-export" tabindex="-1" type="button">Data &amp; Export</button>
           </div>
         </div>
 
         <div class="modal-body">
-          <section id="manage-tab-sources" class="manage-section" role="tabpanel">
+          <section id="manage-tab-sources" class="manage-section" role="tabpanel" aria-labelledby="tab-btn-sources">
             <p class="modal-note">Control how each media app is tracked. Filter mode drops items outside optional min/max duration bounds (in seconds).</p>
             <div id="rules-list" class="rules-list"></div>
             <form id="add-rule-form" class="add-rule-form">
               <input id="add-rule-app" class="text-input" type="text" maxlength="256" placeholder="Add app ID (e.g. Chrome, vlc.exe)" aria-label="App ID" />
-              <button class="pill action-pill" type="submit">Add rule</button>
+              <button id="add-rule-submit" class="pill action-pill" type="submit">Add rule</button>
             </form>
           </section>
 
-          <section id="manage-tab-hygiene" class="manage-section" role="tabpanel" hidden>
+          <section id="manage-tab-hygiene" class="manage-section" role="tabpanel" aria-labelledby="tab-btn-hygiene" hidden>
             <div class="hygiene-group">
               <h3>Hidden tracks</h3>
               <ul id="ignored-tracks-list" class="hygiene-list"></ul>
@@ -211,7 +211,7 @@
             </div>
           </section>
 
-          <section id="manage-tab-export" class="manage-section" role="tabpanel" hidden>
+          <section id="manage-tab-export" class="manage-section" role="tabpanel" aria-labelledby="tab-btn-export" hidden>
             <div class="export-summary">
               <div class="stat-pill">
                 <span class="stat-label">Logged events</span>

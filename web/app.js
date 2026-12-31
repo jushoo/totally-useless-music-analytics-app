@@ -23,6 +23,11 @@
     mergeSearchTimer: null,
     toastTimer: null,
     toastActionHandler: null,
+    toastDurationMs: 0,
+    toastHovered: false,
+    leaderboardReqId: 0,
+    mergeReqId: 0,
+    lastFocused: null,
   };
 
   const els = {
@@ -66,6 +71,7 @@
     rulesList: document.getElementById("rules-list"),
     addRuleForm: document.getElementById("add-rule-form"),
     addRuleApp: document.getElementById("add-rule-app"),
+    addRuleSubmit: document.getElementById("add-rule-submit"),
     ignoredTracksList: document.getElementById("ignored-tracks-list"),
     mergedTracksList: document.getElementById("merged-tracks-list"),
     exportEventsCount: document.getElementById("export-events-count"),
@@ -100,6 +106,19 @@
     return null;
   }
 
+  function scheduleToastDismiss() {
+    if (state.toastTimer) {
+      clearTimeout(state.toastTimer);
+      state.toastTimer = null;
+    }
+    if (state.toastHovered || els.toast.hidden) return;
+    state.toastTimer = setTimeout(() => {
+      els.toast.hidden = true;
+      state.toastActionHandler = null;
+      state.toastTimer = null;
+    }, state.toastDurationMs);
+  }
+
   function showToast(message, actionLabel, onAction) {
     if (state.toastTimer) {
       clearTimeout(state.toastTimer);
@@ -110,16 +129,37 @@
       state.toastActionHandler = onAction;
       els.toastAction.textContent = actionLabel;
       els.toastAction.hidden = false;
+      state.toastDurationMs = 6000;
     } else {
       state.toastActionHandler = null;
       els.toastAction.hidden = true;
+      state.toastDurationMs = 3200;
     }
     els.toast.hidden = false;
-    state.toastTimer = setTimeout(() => {
-      els.toast.hidden = true;
-      state.toastActionHandler = null;
-      state.toastTimer = null;
-    }, actionLabel ? 6000 : 3200);
+    scheduleToastDismiss();
+  }
+
+  function activeModal() {
+    if (!els.mergeModal.hidden) return els.mergeModal;
+    if (!els.manageModal.hidden) return els.manageModal;
+    return null;
+  }
+
+  function trapFocus(ev, modal) {
+    if (ev.key !== "Tab" || !modal) return;
+    const focusables = Array.from(
+      modal.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')
+    ).filter((el) => el.offsetParent !== null);
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (ev.shiftKey && document.activeElement === first) {
+      ev.preventDefault();
+      last.focus();
+    } else if (!ev.shiftKey && document.activeElement === last) {
+      ev.preventDefault();
+      first.focus();
+    }
   }
 
   function applyTheme(theme) {
@@ -288,11 +328,7 @@
     if (!np) return;
     let extraMs = 0;
     if (np.status === "playing") {
-      if (typeof np.updated_at_unix === "number" && np.updated_at_unix > 0) {
-        extraMs = Math.max(0, Date.now() - np.updated_at_unix * 1000);
-      } else {
-        extraMs = Math.max(0, performance.now() - state.nowPlayingReceivedAt);
-      }
+      extraMs = Math.max(0, performance.now() - state.nowPlayingReceivedAt);
     }
     const basePos = np.position_ms != null ? np.position_ms : np.listened_ms || 0;
     const dur = np.duration_ms || 0;
@@ -400,6 +436,7 @@
         mergeBtn.type = "button";
         mergeBtn.className = "row-action-btn";
         mergeBtn.textContent = "Merge";
+        mergeBtn.setAttribute("aria-label", `Merge ${row.label} into another track`);
         mergeBtn.title = `Merge "${row.label}" into another track`;
         mergeBtn.addEventListener("click", () => {
           openMergeModal({
@@ -413,6 +450,7 @@
         hideBtn.type = "button";
         hideBtn.className = "row-action-btn";
         hideBtn.textContent = "Hide";
+        hideBtn.setAttribute("aria-label", `Hide ${row.label} from leaderboards`);
         hideBtn.title = `Hide "${row.label}" from leaderboards`;
         hideBtn.addEventListener("click", () => {
           hideTrackWithUndo(row.track_id, row.label);
@@ -486,6 +524,11 @@
 
   function renderSourceFilters(sources) {
     const normalized = Array.isArray(sources) ? sources : [];
+    if (state.source !== "all" && !normalized.includes(state.source)) {
+      state.source = "all";
+      state.availableSources = normalized;
+      refreshLeaderboard().catch(() => {});
+    }
     const same =
       normalized.length === state.availableSources.length &&
       normalized.every((s, i) => s === state.availableSources[i]);
@@ -498,12 +541,16 @@
     const addBtn = (value, label) => {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = state.source === value ? "source-btn active" : "source-btn";
+      const active = state.source === value;
+      btn.className = active ? "source-btn active" : "source-btn";
+      btn.setAttribute("aria-pressed", String(active));
       btn.textContent = label;
       btn.addEventListener("click", () => {
         state.source = value;
         els.sourceFilters.querySelectorAll(".source-btn").forEach((b) => {
-          b.classList.toggle("active", b === btn);
+          const isAct = b === btn;
+          b.classList.toggle("active", isAct);
+          b.setAttribute("aria-pressed", String(isAct));
         });
         refreshLeaderboard().catch(() => {});
       });
@@ -535,6 +582,7 @@
   }
 
   function openMergeModal(sourceTrack) {
+    state.lastFocused = document.activeElement;
     state.mergeSource = sourceTrack;
     const label = sourceTrack.artist ? `${sourceTrack.title} · ${sourceTrack.artist}` : sourceTrack.title;
     els.mergeSourceLabel.textContent = label;
@@ -545,17 +593,28 @@
   }
 
   function closeMergeModal() {
+    if (state.mergeSearchTimer) {
+      clearTimeout(state.mergeSearchTimer);
+      state.mergeSearchTimer = null;
+    }
     els.mergeModal.hidden = true;
     state.mergeSource = null;
+    if (state.lastFocused && typeof state.lastFocused.focus === "function") {
+      state.lastFocused.focus();
+      state.lastFocused = null;
+    }
   }
 
   async function loadMergeCandidates(query) {
-    if (!state.mergeSource) return;
+    const source = state.mergeSource;
+    if (!source) return;
+    const reqId = ++state.mergeReqId;
     const params = new URLSearchParams({ limit: "150" });
     if (query.trim()) params.set("q", query.trim());
     const res = await fetch(`/api/tracks?${params}`, { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const tracks = await res.json();
+    if (reqId !== state.mergeReqId || !state.mergeSource) return;
     const candidates = (Array.isArray(tracks) ? tracks : []).filter(
       (t) => state.mergeSource && t.id !== state.mergeSource.id
     );
@@ -586,17 +645,17 @@
       pickBtn.className = "pill action-pill";
       pickBtn.textContent = "Merge here";
       pickBtn.addEventListener("click", async () => {
-        if (!state.mergeSource) return;
+        const currentSource = state.mergeSource;
+        if (!currentSource) return;
         pickBtn.disabled = true;
         try {
           await apiJson("POST", "/api/tracks/merge", {
-            source_track_id: state.mergeSource.id,
+            source_track_id: currentSource.id,
             target_track_id: target.id,
           });
-          const mergedFrom = state.mergeSource.title;
-          closeMergeModal();
+          if (!els.mergeModal.hidden) closeMergeModal();
           await refreshLeaderboard();
-          showToast(`Merged "${mergedFrom}" into "${target.title}"`);
+          showToast(`Merged "${currentSource.title}" into "${target.title}"`);
         } catch (err) {
           pickBtn.disabled = false;
           showToast(`Merge failed: ${err.message}`);
@@ -610,12 +669,18 @@
   }
 
   function openManageModal(tab) {
+    state.lastFocused = document.activeElement;
     els.manageModal.hidden = false;
     switchManageTab(tab || state.manageTab || "sources");
+    setTimeout(() => els.manageCloseBtn.focus(), 0);
   }
 
   function closeManageModal() {
     els.manageModal.hidden = true;
+    if (state.lastFocused && typeof state.lastFocused.focus === "function") {
+      state.lastFocused.focus();
+      state.lastFocused = null;
+    }
   }
 
   function switchManageTab(tab) {
@@ -624,6 +689,7 @@
       const active = btn.dataset.manageTab === tab;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-selected", String(active));
+      btn.setAttribute("tabindex", active ? "0" : "-1");
     });
     els.manageTabSources.hidden = tab !== "sources";
     els.manageTabHygiene.hidden = tab !== "hygiene";
@@ -631,9 +697,10 @@
     refreshActiveManageTab();
   }
 
-  function refreshActiveManageTab() {
+  function refreshActiveManageTab(fromSse) {
     if (els.manageModal.hidden) return;
     if (state.manageTab === "sources") {
+      if (fromSse && els.rulesList.contains(document.activeElement)) return;
       loadRulesTab().catch((err) => showToast(`Failed to load rules: ${err.message}`));
     } else if (state.manageTab === "hygiene") {
       loadHygieneTab().catch((err) => showToast(`Failed to load tracks: ${err.message}`));
@@ -671,10 +738,15 @@
       const b = document.createElement("button");
       b.type = "button";
       b.className = selectedMode === val ? "seg-btn active" : "seg-btn";
+      b.setAttribute("aria-pressed", String(selectedMode === val));
       b.textContent = label;
       b.addEventListener("click", () => {
         selectedMode = val;
-        modeButtons.forEach((btn) => btn.classList.toggle("active", btn === b));
+        modeButtons.forEach((btn) => {
+          const isAct = btn === b;
+          btn.classList.toggle("active", isAct);
+          btn.setAttribute("aria-pressed", String(isAct));
+        });
         boundsWrap.hidden = val !== "filter";
       });
       modeButtons.push(b);
@@ -699,6 +771,7 @@
     minInput.min = "0";
     minInput.max = "86400";
     minInput.placeholder = "0";
+    minInput.setAttribute("aria-label", `${prettySource(sourceApp)} minimum duration in seconds`);
     minInput.className = "text-input num-input";
     if (existingRule && existingRule.min_duration_secs != null) {
       minInput.value = String(existingRule.min_duration_secs);
@@ -711,6 +784,7 @@
     maxInput.min = "1";
     maxInput.max = "86400";
     maxInput.placeholder = "900";
+    maxInput.setAttribute("aria-label", `${prettySource(sourceApp)} maximum duration in seconds`);
     maxInput.className = "text-input num-input";
     if (existingRule && existingRule.max_duration_secs != null) {
       maxInput.value = String(existingRule.max_duration_secs);
@@ -783,7 +857,7 @@
       resetBtn.addEventListener("click", async () => {
         resetBtn.disabled = true;
         try {
-          await apiJson("DELETE", `/api/rules/${encodeURIComponent(sourceApp)}`);
+          await apiJson("DELETE", `/api/rules?source_app=${encodeURIComponent(sourceApp)}`);
           showToast(`Reset rule for ${prettySource(sourceApp)}`);
           await loadRulesTab();
         } catch (err) {
@@ -931,6 +1005,7 @@
   }
 
   async function refreshLeaderboard() {
+    const reqId = ++state.leaderboardReqId;
     const params = new URLSearchParams({
       range: state.range,
       rank_by: state.sort,
@@ -943,6 +1018,7 @@
     const res = await fetch(`/api/leaderboard?${params}`, { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    if (reqId !== state.leaderboardReqId) return;
 
     els.statPlays.textContent = String(data.total_plays || 0);
     els.statTime.textContent = formatDurationCompact(data.total_listened_ms || 0);
@@ -1014,7 +1090,7 @@
           refreshLeaderboard().catch(() => {});
         } else if (msg.kind === "library_changed") {
           refreshLeaderboard().catch(() => {});
-          refreshActiveManageTab();
+          refreshActiveManageTab(true);
         } else if (msg.kind === "tracking_state") {
           state.trackingPaused = Boolean(msg.paused);
           updateStatusUi();
@@ -1031,15 +1107,20 @@
 
     es.onerror = () => {
       state.sseOpen = false;
-      state.connected = false;
       updateStatusUi();
+      if (state.connected && !state.trackingPaused) {
+        setStatus("offline", "Reconnecting");
+      }
     };
   }
 
   document.querySelectorAll("[data-range]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll("[data-range]").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
+      document.querySelectorAll("[data-range]").forEach((b) => {
+        const isAct = b === btn;
+        b.classList.toggle("active", isAct);
+        b.setAttribute("aria-pressed", String(isAct));
+      });
       state.range = btn.dataset.range;
       refreshLeaderboard().catch(() => {});
     });
@@ -1047,8 +1128,11 @@
 
   document.querySelectorAll("[data-sort]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll("[data-sort]").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
+      document.querySelectorAll("[data-sort]").forEach((b) => {
+        const isAct = b === btn;
+        b.classList.toggle("active", isAct);
+        b.setAttribute("aria-pressed", String(isAct));
+      });
       state.sort = btn.dataset.sort;
       refreshLeaderboard().catch(() => {});
     });
@@ -1098,14 +1182,24 @@
     if (ev.target === els.manageModal) closeManageModal();
   });
 
-  document.querySelectorAll("[data-manage-tab]").forEach((btn) => {
+  const manageTabButtons = Array.from(document.querySelectorAll("[data-manage-tab]"));
+  manageTabButtons.forEach((btn, idx) => {
     btn.addEventListener("click", () => switchManageTab(btn.dataset.manageTab));
+    btn.addEventListener("keydown", (ev) => {
+      if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+      ev.preventDefault();
+      const step = ev.key === "ArrowRight" ? 1 : -1;
+      const next = manageTabButtons[(idx + step + manageTabButtons.length) % manageTabButtons.length];
+      switchManageTab(next.dataset.manageTab);
+      next.focus();
+    });
   });
 
   els.addRuleForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const app = els.addRuleApp.value.trim();
     if (!app) return;
+    els.addRuleSubmit.disabled = true;
     try {
       await apiJson("PUT", "/api/rules", {
         source_app: app,
@@ -1118,6 +1212,8 @@
       await loadRulesTab();
     } catch (err) {
       showToast(`Add rule failed: ${err.message}`);
+    } finally {
+      els.addRuleSubmit.disabled = false;
     }
   });
 
@@ -1135,6 +1231,29 @@
     }, 150);
   });
 
+  els.toast.addEventListener("mouseenter", () => {
+    state.toastHovered = true;
+    if (state.toastTimer) {
+      clearTimeout(state.toastTimer);
+      state.toastTimer = null;
+    }
+  });
+  els.toast.addEventListener("mouseleave", () => {
+    state.toastHovered = false;
+    scheduleToastDismiss();
+  });
+  els.toast.addEventListener("focusin", () => {
+    state.toastHovered = true;
+    if (state.toastTimer) {
+      clearTimeout(state.toastTimer);
+      state.toastTimer = null;
+    }
+  });
+  els.toast.addEventListener("focusout", () => {
+    state.toastHovered = false;
+    scheduleToastDismiss();
+  });
+
   els.toastAction.addEventListener("click", () => {
     const fn = state.toastActionHandler;
     state.toastActionHandler = null;
@@ -1147,12 +1266,17 @@
   });
 
   document.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape") return;
-    if (!els.mergeModal.hidden) {
-      closeMergeModal();
-    } else if (!els.manageModal.hidden) {
-      closeManageModal();
+    const open = activeModal();
+    if (!open) return;
+    if (ev.key === "Escape") {
+      if (open === els.mergeModal) {
+        closeMergeModal();
+      } else {
+        closeManageModal();
+      }
+      return;
     }
+    trapFocus(ev, open);
   });
 
   initTheme();

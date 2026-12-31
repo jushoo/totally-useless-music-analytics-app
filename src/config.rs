@@ -1,5 +1,9 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Runtime configuration for the TUMAA daemon and local dashboard server.
 #[derive(Debug, Clone, PartialEq)]
@@ -63,19 +67,51 @@ impl AppConfig {
     }
 }
 
-/// Persist the daemon's active loopback TCP port as plain ASCII digits.
+/// Persist the daemon's active loopback TCP port atomically as plain ASCII digits.
 pub fn write_runtime_port(path: &Path, port: u16) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
     {
-        fs::create_dir_all(parent)?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlink runtime.port",
+        ));
     }
-    fs::write(path, port.to_string())
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let seq = PORT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!("runtime.port.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(port.to_string().as_bytes())?;
+        file.flush()?;
+        drop(file);
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
-/// Read and validate the daemon's active loopback port from `runtime.port`.
+/// Read and validate the daemon's active loopback port from `runtime.port` (bounded, no symlinks).
 pub fn read_runtime_port(path: &Path) -> Option<u16> {
-    let raw = fs::read_to_string(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut raw = String::new();
+    file.take(16).read_to_string(&mut raw).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return None;
