@@ -137,20 +137,18 @@ web/               SolidJS 2.0 + Solid UI + Tailwind v4 dashboard source (built 
 You'll need Windows, a Rust toolchain (`rustup` / `cargo`), and [Bun](https://bun.sh) for building the frontend. Don't ask the author how to troubleshoot `rustup`—he just prays when the terminal turns red.
 
 ```powershell
-# Build the SolidJS + Solid UI dashboard into web/dist/ (embedded by rust-embed)
-cd web
-bun install
-bun run build
-cd ..
-
 # Check if the compiler is in a good mood today
+# (build.rs automatically installs deps if missing and builds web/dist/ via Bun)
 cargo check
 
 # Run the unit tests (yes, there are actual tests—don't look so shocked)
 cargo test
 
-# Build the silent Windows release binary (no console window when launched directly)
+# Build the silent Windows release binary (auto-builds web/dist/ and bakes it into tumaa.exe)
 cargo build --release
+
+# Skip the automatic frontend build when web/dist/ is already up to date:
+# $env:TUMAA_SKIP_WEB_BUILD = "1"
 
 # Launch the system tray daemon directly (default command on Windows)
 cargo run
