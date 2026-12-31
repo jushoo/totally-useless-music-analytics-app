@@ -49,6 +49,15 @@ impl PlayOutcome {
             Self::Partial => "partial",
         }
     }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "played" => Some(Self::Played),
+            "skipped" => Some(Self::Skipped),
+            "partial" => Some(Self::Partial),
+            _ => None,
+        }
+    }
 }
 
 /// Append-only listening event preserving original raw metadata.
@@ -65,4 +74,40 @@ pub struct PlayEvent {
     pub listened_ms: u64,
     pub track_duration_ms: Option<u64>,
     pub outcome: PlayOutcome,
+}
+
+/// Tracking mode for a source application in `source_rules`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceRuleMode {
+    Track,
+    Filter,
+    Ignore,
+}
+
+impl SourceRuleMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Track => "track",
+            Self::Filter => "filter",
+            Self::Ignore => "ignore",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "track" => Some(Self::Track),
+            "filter" => Some(Self::Filter),
+            "ignore" => Some(Self::Ignore),
+            _ => None,
+        }
+    }
+}
+
+/// Per-application filtering rule stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRule {
+    pub source_app: String,
+    pub mode: SourceRuleMode,
+    pub max_duration_secs: Option<u64>,
+    pub min_duration_secs: Option<u64>,
 }

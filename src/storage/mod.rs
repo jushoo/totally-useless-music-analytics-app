@@ -1,3 +1,6 @@
+pub mod art;
+pub mod sqlite;
+
 use std::fmt;
 
 use crate::model::{CanonicalTrack, PlayEvent};
@@ -11,6 +14,7 @@ pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 pub enum StorageError {
     NotImplemented,
     Database(String),
+    Io(String),
 }
 
 impl fmt::Display for StorageError {
@@ -18,13 +22,14 @@ impl fmt::Display for StorageError {
         match self {
             Self::NotImplemented => write!(f, "storage backend is not implemented yet"),
             Self::Database(msg) => write!(f, "storage error: {msg}"),
+            Self::Io(msg) => write!(f, "storage I/O error: {msg}"),
         }
     }
 }
 
 impl std::error::Error for StorageError {}
 
-/// Storage abstraction to be backed by SQLite (`rusqlite`) in Phase 1.
+/// Storage abstraction backed by SQLite (`sqlite::SqliteStore`).
 pub trait EventStore {
     fn upsert_track(
         &mut self,

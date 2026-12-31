@@ -15,6 +15,8 @@ pub struct AppConfig {
     pub min_play_ratio: f32,
     /// Plays shorter than this (seconds) when abandoned are recorded as skips.
     pub skip_threshold_secs: u64,
+    /// Sessions shorter than this (milliseconds) are dropped as accidental blips.
+    pub min_event_ms: u64,
     /// Optional cap (seconds) for browser media items to filter long video essays.
     pub browser_max_duration_secs: Option<u64>,
 }
@@ -28,6 +30,7 @@ impl Default for AppConfig {
             min_play_secs: 30,
             min_play_ratio: 0.5,
             skip_threshold_secs: 15,
+            min_event_ms: 1_000,
             browser_max_duration_secs: Some(900),
         }
     }
@@ -51,7 +54,22 @@ impl AppConfig {
 }
 
 fn default_data_dir() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA")
+    resolve_data_dir(
+        std::env::var_os("TUMAA_DATA_DIR"),
+        std::env::var_os("APPDATA"),
+    )
+}
+
+fn resolve_data_dir(
+    override_dir: Option<std::ffi::OsString>,
+    appdata: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(dir) = override_dir
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(appdata) = appdata
         && !appdata.is_empty()
     {
         return PathBuf::from(appdata).join("tumaa");
@@ -62,6 +80,7 @@ fn default_data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
 
     #[test]
     fn default_config_binds_loopback_and_derives_paths() {
@@ -74,6 +93,23 @@ mod tests {
         assert_eq!(cfg.min_play_secs, 30);
         assert!((cfg.min_play_ratio - 0.5).abs() < f32::EPSILON);
         assert_eq!(cfg.skip_threshold_secs, 15);
+        assert_eq!(cfg.min_event_ms, 1_000);
         assert_eq!(cfg.browser_max_duration_secs, Some(900));
+    }
+
+    #[test]
+    fn data_dir_prefers_override_then_appdata_then_fallback() {
+        assert_eq!(
+            resolve_data_dir(Some(OsString::from("custom")), Some(OsString::from("C:\\AppData"))),
+            PathBuf::from("custom")
+        );
+        assert_eq!(
+            resolve_data_dir(Some(OsString::from("")), Some(OsString::from("C:\\AppData"))),
+            PathBuf::from("C:\\AppData").join("tumaa")
+        );
+        assert_eq!(
+            resolve_data_dir(None, None),
+            PathBuf::from("./.tumaa-data")
+        );
     }
 }
