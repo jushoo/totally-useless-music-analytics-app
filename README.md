@@ -48,17 +48,17 @@ Current status on this branch: **the silent Windows system tray daemon, the live
   - Scrubs trailing clutter like `(Official Video)`, `(Official Music Video)`, `[Lyrics]`, `(HD)`, `(4K)`, `(Remastered 2011)`, and friends—while keeping meaningful qualifiers like `(Live)` separate.
   - **Never overwrites raw history:** Original `raw_title`, `raw_artist`, and `raw_album` are preserved verbatim in `play_events`.
 - **Bundled SQLite in WAL Mode:** Stored locally at `%APPDATA%\tumaa\tumaa.db` (zero external DLL setup; overrideable with `TUMAA_DATA_DIR`). Kept outside synced OneDrive folders on purpose because OneDrive touching a live SQLite WAL file is a horror movie.
-- **Offline Album Art Cache:** Pulls thumbnails from SMTC (with timed WinRT reads and per-source timeout backoff), hashes them with **BLAKE3**, stores each unique cover once in `%APPDATA%\tumaa\art\`, and automatically prunes oldest files above a `250 MiB` / `2,500`-file soft quota at startup.
+- **Offline Album Art Cache:** Pulls thumbnails from SMTC (with timed WinRT reads and per-source timeout backoff), hashes them with **BLAKE3**, stores each unique cover once in `%APPDATA%\tumaa\art\`, rejects symlinks, and prunes oldest files above a `250 MiB` / `2,500`-file soft quota hourly (plus stale `.tmp.` leftovers).
 - **CLI Commands Ready Today:** `tray` (default on Windows), `watch`, `serve`, `status`, `recent [N]`, and `help` (plus `-p` / `--port <PORT>` and `TUMAA_PORT`).
 
 ### System Tray Daemon & Library Hygiene (Phase 3)
 - **Native Windows System Tray Icon:** Procedural monochrome vinyl icon with `Open Dashboard` (also on left-click), `Pause / Resume Tracking`, `Launch at Windows Login`, and `Quit TUMAA` (flushes the active session cleanly before exiting).
 - **No Console Window in Release Builds:** Uses `windows_subsystem = "windows"` in release builds while calling `AttachConsole` for explicit CLI subcommands (`status`, `recent`, `watch`, `serve`, `help`).
-- **Single-Instance Guard:** Uses `Local\TUMAA-SingleInstance-Mutex` and `%APPDATA%\tumaa\runtime.port` so launching a second copy opens the existing dashboard tab and exits `0`.
+- **Single-Instance Guard:** Uses a `data_dir`-scoped `Local\TUMAA-SingleInstance-<hash>` mutex and atomic `%APPDATA%\tumaa\runtime.port` so launching a second copy opens the existing dashboard tab and exits `0`.
 - **Optional Launch at Windows Login:** Toggles `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TUMAA` with a quoted executable path.
 - **Reversible Library Hygiene:** Hide tracks ("Not Music") with a 6-second Undo toast, restore hidden tracks, merge duplicates (flat 1-hop `merged_into_track_id`) and unmerge anytime, and edit per-app `source_rules` (`track` / `filter` / `ignore` + duration bounds) live from the **Manage** modal.
 - **JSON & CSV Exports (`/api/export`):** Download a point-in-time snapshot as JSON or RFC 4180 CSV with automatic spreadsheet formula-injection neutralization.
-- **Mutation Security:** All `POST`/`PUT`/`DELETE` endpoints require `X-Tumaa-Request: 1`, JSON `Content-Type` when sending a body, and enforce a `64 KiB` body limit on top of loopback `Host`/`Origin`/`Sec-Fetch-Site` checks.
+- **Mutation Security:** All `POST`/`PUT`/`DELETE`/`PATCH` endpoints require `X-Tumaa-Request: 1`, JSON `Content-Type` when sending a body, single-value headers (duplicates rejected), `Cache-Control: no-store`, concurrency caps, and a `64 KiB` body limit on top of loopback `Host`/`Origin`/`Sec-Fetch-Site` checks.
 
 ### Localhost HTTP API & Monochrome Dashboard (Phase 2)
 - **Embedded Axum Server (`127.0.0.1:8742`):** Static assets are baked straight into the single `.exe` via `rust-embed`—reuse the browser you already have open instead of shipping another 600 MB Chromium instance. Automatically falls back to the next free loopback port if `8742` is busy or Windows gets moody, and supports `--port <PORT>` / `TUMAA_PORT`.
