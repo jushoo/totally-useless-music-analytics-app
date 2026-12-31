@@ -12,6 +12,7 @@
     source: "all",
     nowPlaying: null,
     nowPlayingReceivedAt: 0,
+    failedArtHash: null,
     availableSources: [],
     eventSource: null,
   };
@@ -56,8 +57,8 @@
     } else {
       document.documentElement.removeAttribute("data-theme");
     }
-    els.iconMoon.hidden = isDark;
-    els.iconSun.hidden = !isDark;
+    els.iconMoon.toggleAttribute("hidden", isDark);
+    els.iconSun.toggleAttribute("hidden", !isDark);
     try {
       localStorage.setItem(THEME_KEY, isDark ? "dark" : "light");
     } catch {
@@ -170,13 +171,21 @@
     els.npState.textContent = isPlaying ? "Playing" : np.status === "paused" ? "Paused" : "Stopped";
     els.npState.classList.toggle("inverted", isPlaying);
 
-    if (isValidArtHash(np.art_hash)) {
+    if (np.art_hash !== state.failedArtHash) {
+      state.failedArtHash = null;
+    }
+
+    if (isValidArtHash(np.art_hash) && np.art_hash !== state.failedArtHash) {
       const nextSrc = `/art/${np.art_hash}`;
       if (els.npArtImg.getAttribute("src") !== nextSrc) {
+        els.npArtImg.hidden = true;
+        els.npArtFallback.hidden = false;
         els.npArtImg.src = nextSrc;
       }
-      els.npArtImg.hidden = false;
-      els.npArtFallback.hidden = true;
+      if (els.npArtImg.complete && els.npArtImg.naturalWidth > 0) {
+        els.npArtImg.hidden = false;
+        els.npArtFallback.hidden = true;
+      }
     } else {
       els.npArtImg.hidden = true;
       els.npArtImg.removeAttribute("src");
@@ -501,7 +510,15 @@
     });
   });
 
+  els.npArtImg.addEventListener("load", () => {
+    if (els.npArtImg.getAttribute("src")) {
+      els.npArtImg.hidden = false;
+      els.npArtFallback.hidden = true;
+    }
+  });
+
   els.npArtImg.addEventListener("error", () => {
+    state.failedArtHash = state.nowPlaying?.art_hash || null;
     els.npArtImg.hidden = true;
     els.npArtImg.removeAttribute("src");
     els.npArtFallback.hidden = false;

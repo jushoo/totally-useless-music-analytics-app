@@ -47,12 +47,126 @@ impl MediaWatcher for SmtcWatcher {
     }
 }
 
+/// Maximum thumbnail fetch attempts for a single track when SMTC returns no image yet.
+#[cfg(any(target_os = "windows", test))]
+const MAX_ART_RETRIES: u8 = 6;
+
+/// Minimum cooldown between retry attempts so event bursts do not exhaust retries instantly.
+#[cfg(any(target_os = "windows", test))]
+const MIN_ART_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_000);
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArtCacheKey {
+    source_app: String,
+    title: String,
+    artist: String,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ArtCacheKey {
+    fn new(source_app: &str, title: &str, artist: &str) -> Self {
+        Self {
+            source_app: source_app.trim().to_ascii_lowercase(),
+            title: title.trim().to_ascii_lowercase(),
+            artist: artist.trim().to_ascii_lowercase(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ThumbnailFetch {
+    Cached(String),
+    RetryLater,
+    TerminalReject,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+struct ArtCacheState {
+    key: Option<ArtCacheKey>,
+    hash: Option<String>,
+    attempts: u8,
+    exhausted: bool,
+    last_attempt: Option<std::time::Instant>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ArtCacheState {
+    fn reset(&mut self) {
+        self.key = None;
+        self.hash = None;
+        self.attempts = 0;
+        self.exhausted = false;
+        self.last_attempt = None;
+    }
+
+    fn resolve<F>(
+        &mut self,
+        key: ArtCacheKey,
+        now: std::time::Instant,
+        fetch: F,
+    ) -> Option<String>
+    where
+        F: FnOnce() -> ThumbnailFetch,
+    {
+        let same_key = self.key.as_ref() == Some(&key);
+        if same_key && (self.hash.is_some() || self.exhausted || self.attempts >= MAX_ART_RETRIES) {
+            return self.hash.clone();
+        }
+        if same_key
+            && self.hash.is_none()
+            && self
+                .last_attempt
+                .is_some_and(|prev| now.saturating_duration_since(prev) < MIN_ART_RETRY_INTERVAL)
+        {
+            return None;
+        }
+
+        let attempt = if same_key {
+            self.attempts.saturating_add(1)
+        } else {
+            1
+        };
+
+        self.key = Some(key);
+        self.attempts = attempt;
+        self.last_attempt = Some(now);
+
+        match fetch() {
+            ThumbnailFetch::Cached(hash) => {
+                if attempt > 1 {
+                    tracing::debug!(attempt, "SMTC thumbnail recovered on retry");
+                }
+                self.hash = Some(hash.clone());
+                self.exhausted = false;
+                Some(hash)
+            }
+            ThumbnailFetch::RetryLater => {
+                self.hash = None;
+                self.exhausted = attempt >= MAX_ART_RETRIES;
+                if self.exhausted {
+                    tracing::debug!(attempts = attempt, "SMTC thumbnail retries exhausted");
+                }
+                None
+            }
+            ThumbnailFetch::TerminalReject => {
+                self.hash = None;
+                self.exhausted = true;
+                tracing::debug!(attempt, "SMTC thumbnail terminally rejected");
+                None
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, SyncSender};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tokio::sync::mpsc::{self as tokio_mpsc, UnboundedReceiver};
     use tracing::{debug, warn};
@@ -66,13 +180,13 @@ mod platform {
     use windows::Storage::Streams::DataReader;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
+    use super::{ArtCacheKey, ArtCacheState, ThumbnailFetch};
     use crate::media::MediaError;
     use crate::model::{PlaybackStatus, RawMediaSnapshot};
-    use crate::storage::art::ArtCache;
+    use crate::storage::art::{ArtCache, MAX_ART_BYTES};
     use crate::tracker::{is_browser_source, is_music_app};
 
     pub const BACKEND_NAME: &str = "windows-smtc";
-    const MAX_ART_BYTES: u64 = 10 * 1024 * 1024;
     const WAKE_INTERVAL: Duration = Duration::from_secs(2);
 
     struct ComGuard(bool);
@@ -104,11 +218,6 @@ mod platform {
                 unsafe { CoUninitialize() };
             }
         }
-    }
-
-    struct CachedArt {
-        key: (String, String, String, Option<String>),
-        hash: Option<String>,
     }
 
     struct SessionSubscription {
@@ -176,7 +285,7 @@ mod platform {
     pub fn snapshot_once(art_cache: Option<&ArtCache>) -> Result<Option<RawMediaSnapshot>, MediaError> {
         let _com = ComGuard::init_mta()?;
         let manager = request_manager()?;
-        let mut cached_art = None;
+        let mut cached_art = ArtCacheState::default();
         Ok(read_best_snapshot(&manager, art_cache, &mut cached_art))
     }
 
@@ -221,7 +330,7 @@ mod platform {
             .map_err(|e| MediaError::Unavailable(format!("SessionsChanged subscribe failed: {e}")))?;
 
         let mut subscriptions: Vec<SessionSubscription> = Vec::new();
-        let mut cached_art: Option<CachedArt> = None;
+        let mut cached_art = ArtCacheState::default();
         let mut last_sent: Option<Option<RawMediaSnapshot>> = None;
 
         while !stop.load(Ordering::Acquire) {
@@ -282,7 +391,7 @@ mod platform {
     fn read_best_snapshot(
         manager: &SmtcManager,
         art_cache: Option<&ArtCache>,
-        cached_art: &mut Option<CachedArt>,
+        cached_art: &mut ArtCacheState,
     ) -> Option<RawMediaSnapshot> {
         let current_app = manager
             .GetCurrentSession()
@@ -362,32 +471,25 @@ mod platform {
             }
         }
 
-        let best = best?;
+        let Some(best) = best else {
+            cached_art.reset();
+            return None;
+        };
         if best.title.trim().is_empty() {
+            cached_art.reset();
             return None;
         }
 
         let (duration_ms, position_ms) = read_timeline(&best.session);
 
-        let art_hash = if let Some(cache) = art_cache {
-            let key = (
-                best.source_app.clone(),
-                best.title.clone(),
-                best.artist.clone(),
-                best.album.clone(),
-            );
-            if let Some(prev) = cached_art.as_ref()
-                && prev.key == key
-            {
-                prev.hash.clone()
-            } else {
-                let hash = best
-                    .props
-                    .as_ref()
-                    .and_then(|p| read_and_cache_thumbnail(p, cache));
-                *cached_art = Some(CachedArt { key, hash: hash.clone() });
-                hash
-            }
+        let art_hash = if best.status == PlaybackStatus::Stopped {
+            None
+        } else if let Some(cache) = art_cache {
+            let key = ArtCacheKey::new(&best.source_app, &best.title, &best.artist);
+            cached_art.resolve(key, Instant::now(), || match best.props.as_ref() {
+                Some(p) => read_and_cache_thumbnail(p, cache),
+                None => ThumbnailFetch::RetryLater,
+            })
         } else {
             None
         };
@@ -425,27 +527,95 @@ mod platform {
         }
     }
 
-    fn read_and_cache_thumbnail(props: &SmtcMediaProperties, cache: &ArtCache) -> Option<String> {
-        let thumb_ref = props.Thumbnail().ok()?;
-        let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
-        let size = stream.Size().ok()?;
-        if size == 0 || size > MAX_ART_BYTES {
-            return None;
+    fn read_and_cache_thumbnail(props: &SmtcMediaProperties, cache: &ArtCache) -> ThumbnailFetch {
+        let Some(thumb_ref) = props
+            .Thumbnail()
+            .inspect_err(|err| debug!(error = ?err, "SMTC thumbnail unavailable"))
+            .ok()
+        else {
+            return ThumbnailFetch::RetryLater;
+        };
+        let Some(stream_op) = thumb_ref
+            .OpenReadAsync()
+            .inspect_err(|err| debug!(error = ?err, "SMTC thumbnail OpenReadAsync failed"))
+            .ok()
+        else {
+            return ThumbnailFetch::RetryLater;
+        };
+        let Some(stream) = stream_op
+            .get()
+            .inspect_err(|err| debug!(error = ?err, "SMTC thumbnail stream read failed"))
+            .ok()
+        else {
+            return ThumbnailFetch::RetryLater;
+        };
+        let Some(size) = stream
+            .Size()
+            .inspect_err(|err| debug!(error = ?err, "SMTC thumbnail Size() failed"))
+            .ok()
+        else {
+            return ThumbnailFetch::RetryLater;
+        };
+        if size == 0 {
+            debug!("SMTC thumbnail stream is empty");
+            return ThumbnailFetch::RetryLater;
         }
-        let input = stream.GetInputStreamAt(0).ok()?;
-        let reader = DataReader::CreateDataReader(&input).ok()?;
-        let loaded = reader.LoadAsync(size as u32).ok()?.get().ok()? as usize;
-        if loaded == 0 {
-            return None;
+        if size > MAX_ART_BYTES as u64 {
+            debug!(size, max_bytes = MAX_ART_BYTES, "SMTC thumbnail exceeds max size");
+            return ThumbnailFetch::TerminalReject;
         }
-        let mut bytes = vec![0u8; loaded];
-        reader.ReadBytes(&mut bytes).ok()?;
+        let Some(input) = stream
+            .GetInputStreamAt(0)
+            .inspect_err(|err| debug!(error = ?err, "SMTC thumbnail GetInputStreamAt failed"))
+            .ok()
+        else {
+            return ThumbnailFetch::RetryLater;
+        };
+        let Some(reader) = DataReader::CreateDataReader(&input)
+            .inspect_err(|err| debug!(error = ?err, "SMTC thumbnail CreateDataReader failed"))
+            .ok()
+        else {
+            return ThumbnailFetch::RetryLater;
+        };
+        let Some(loaded_op) = reader
+            .LoadAsync(size as u32)
+            .inspect_err(|err| debug!(error = ?err, "SMTC thumbnail LoadAsync start failed"))
+            .ok()
+        else {
+            return ThumbnailFetch::RetryLater;
+        };
+        let Some(loaded) = loaded_op
+            .get()
+            .inspect_err(|err| debug!(error = ?err, "SMTC thumbnail LoadAsync failed"))
+            .ok()
+        else {
+            return ThumbnailFetch::RetryLater;
+        };
+        if loaded == 0 || loaded != size as u32 {
+            debug!(loaded, expected = size, "SMTC thumbnail stream truncated or empty");
+            return ThumbnailFetch::RetryLater;
+        }
+
+        let mut bytes = vec![0u8; loaded as usize];
+        if reader
+            .ReadBytes(&mut bytes)
+            .inspect_err(|err| debug!(error = ?err, "SMTC thumbnail ReadBytes failed"))
+            .is_err()
+        {
+            return ThumbnailFetch::RetryLater;
+        }
+
+        if ArtCache::detect_extension(&bytes).is_none() {
+            debug!("SMTC thumbnail rejected due to unsupported image format");
+            return ThumbnailFetch::TerminalReject;
+        }
 
         match cache.store_bytes(&bytes) {
-            Ok(hash) => hash,
+            Ok(Some(hash)) => ThumbnailFetch::Cached(hash),
+            Ok(None) => ThumbnailFetch::TerminalReject,
             Err(err) => {
-                debug!("failed to cache album art thumbnail: {err}");
-                None
+                debug!(error = ?err, "failed to cache album art thumbnail");
+                ThumbnailFetch::TerminalReject
             }
         }
     }
@@ -483,5 +653,129 @@ mod platform {
     ) -> UnboundedReceiver<Option<RawMediaSnapshot>> {
         let (_tx, rx) = mpsc::unbounded_channel();
         rx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn key(source: &str, title: &str, artist: &str) -> ArtCacheKey {
+        ArtCacheKey::new(source, title, artist)
+    }
+
+    #[test]
+    fn retries_missing_thumbnail_with_cooldown_and_caches_once_available() {
+        let mut state = ArtCacheState::default();
+        let mut calls = 0;
+        let t0 = Instant::now();
+
+        // First attempt misses.
+        assert_eq!(
+            state.resolve(key("Spotify.exe", "Attention", "NewJeans"), t0, || {
+                calls += 1;
+                ThumbnailFetch::RetryLater
+            }),
+            None
+        );
+        assert_eq!(calls, 1);
+
+        // Burst callbacks inside cooldown do not fetch or burn attempts.
+        assert_eq!(
+            state.resolve(
+                key("  spotify.exe ", "attention", "NEWJEANS"),
+                t0 + Duration::from_millis(200),
+                || {
+                    calls += 1;
+                    ThumbnailFetch::RetryLater
+                }
+            ),
+            None
+        );
+        assert_eq!(calls, 1);
+
+        // After cooldown elapses, retry succeeds and caches the hash.
+        let hash = "a".repeat(64);
+        assert_eq!(
+            state.resolve(
+                key("Spotify.exe", "Attention", "NewJeans"),
+                t0 + MIN_ART_RETRY_INTERVAL,
+                || {
+                    calls += 1;
+                    ThumbnailFetch::Cached(hash.clone())
+                }
+            ),
+            Some(hash.clone())
+        );
+        assert_eq!(calls, 2);
+
+        // Subsequent calls return cached hash without re-fetching.
+        assert_eq!(
+            state.resolve(
+                key("Spotify.exe", "Attention", "NewJeans"),
+                t0 + MIN_ART_RETRY_INTERVAL * 5,
+                || {
+                    calls += 1;
+                    ThumbnailFetch::Cached("b".repeat(64))
+                }
+            ),
+            Some(hash)
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn stops_on_terminal_reject_and_max_retries_then_resets() {
+        let mut state = ArtCacheState::default();
+        let mut calls = 0;
+        let t0 = Instant::now();
+
+        // Terminal rejection stops retrying after a single attempt.
+        assert_eq!(
+            state.resolve(key("Chrome", "Huge Video", "Channel"), t0, || {
+                calls += 1;
+                ThumbnailFetch::TerminalReject
+            }),
+            None
+        );
+        assert_eq!(
+            state.resolve(
+                key("Chrome", "Huge Video", "Channel"),
+                t0 + MIN_ART_RETRY_INTERVAL * 10,
+                || {
+                    calls += 1;
+                    ThumbnailFetch::Cached("d".repeat(64))
+                }
+            ),
+            None
+        );
+        assert_eq!(calls, 1);
+
+        // Changing artist resets state and retries up to MAX_ART_RETRIES.
+        let mut now = t0 + MIN_ART_RETRY_INTERVAL * 20;
+        for _ in 0..(MAX_ART_RETRIES + 3) {
+            assert_eq!(
+                state.resolve(key("Chrome", "Huge Video", "Other Artist"), now, || {
+                    calls += 1;
+                    ThumbnailFetch::RetryLater
+                }),
+                None
+            );
+            now += MIN_ART_RETRY_INTERVAL;
+        }
+        assert_eq!(calls, 1 + MAX_ART_RETRIES as usize);
+
+        // Resetting (e.g. player stopped) allows retrying the same track later.
+        state.reset();
+        let hash = "c".repeat(64);
+        assert_eq!(
+            state.resolve(key("Chrome", "Huge Video", "Other Artist"), now, || {
+                calls += 1;
+                ThumbnailFetch::Cached(hash.clone())
+            }),
+            Some(hash)
+        );
+        assert_eq!(calls, 2 + MAX_ART_RETRIES as usize);
     }
 }
