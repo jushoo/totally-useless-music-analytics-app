@@ -1,12 +1,33 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use tracing::debug;
 
 use crate::storage::StorageError;
 
+/// Age after which orphaned `.tmp.` files in the art cache may be deleted by [`ArtCache::prune`].
+const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
+
 /// Maximum permitted size (5 MiB) for a single cached album art thumbnail.
 pub const MAX_ART_BYTES: usize = 5 * 1024 * 1024;
+
+/// Default soft disk quota (250 MiB) for cached album art files.
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 250 * 1024 * 1024;
+
+/// Default maximum number of cached album art files kept on disk.
+pub const DEFAULT_MAX_CACHE_FILES: usize = 2_500;
+
+/// Summary returned by [`ArtCache::prune`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PruneStats {
+    pub removed_files: usize,
+    pub removed_bytes: u64,
+    pub remaining_files: usize,
+    pub remaining_bytes: u64,
+}
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -69,8 +90,19 @@ impl ArtCache {
             .map_err(|e| StorageError::Io(format!("create art dir failed: {e}")))?;
 
         let path = self.art_dir.join(format!("{hash}.{ext}"));
-        if path.exists() {
-            return Ok(Some(hash));
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(StorageError::Io(
+                    "refusing to follow symlink in art cache".to_string(),
+                ));
+            }
+            Ok(meta) if meta.is_file() => return Ok(Some(hash)),
+            Ok(_) => {
+                return Err(StorageError::Io(
+                    "unexpected non-file entry in art cache".to_string(),
+                ));
+            }
+            Err(_) => {}
         }
 
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -105,18 +137,158 @@ impl ArtCache {
         Ok(Some(hash))
     }
 
-    /// Locate a cached album art file by validated BLAKE3 hash.
+    /// Locate a cached album art file by validated BLAKE3 hash (rejecting symlinks).
     pub fn find_path(&self, hash: &str) -> Option<PathBuf> {
         if !Self::is_valid_hash(hash) {
             return None;
         }
         for ext in ["jpg", "png", "webp"] {
             let candidate = self.art_dir.join(format!("{hash}.{ext}"));
-            if candidate.is_file() {
+            if let Ok(meta) = fs::symlink_metadata(&candidate)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
                 return Some(candidate);
             }
         }
         None
+    }
+
+    /// Read validated album art bytes directly with symlink rejection and a bounded reader
+    /// to avoid TOCTOU size-check races.
+    pub fn read_validated_bytes(
+        &self,
+        hash: &str,
+    ) -> Result<Option<(&'static str, Vec<u8>)>, StorageError> {
+        if !Self::is_valid_hash(hash) {
+            return Ok(None);
+        }
+        for (ext, mime) in [
+            ("jpg", "image/jpeg"),
+            ("png", "image/png"),
+            ("webp", "image/webp"),
+        ] {
+            let candidate = self.art_dir.join(format!("{hash}.{ext}"));
+            let meta = match fs::symlink_metadata(&candidate) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(StorageError::Io(format!("stat art file failed: {err}"))),
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Ok(None);
+            }
+            let file = match fs::File::open(&candidate) {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(StorageError::Io(format!("open art file failed: {err}"))),
+            };
+            let mut bytes = Vec::new();
+            file.take(MAX_ART_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| StorageError::Io(format!("read art file failed: {e}")))?;
+            if bytes.len() > MAX_ART_BYTES {
+                return Ok(None);
+            }
+            return Ok(Some((mime, bytes)));
+        }
+        Ok(None)
+    }
+
+    /// Prune oldest cached image files (by modification time) until total size is at most
+    /// `max_bytes` and total file count is at most `max_files`. Also reaps stale `.tmp.` files.
+    pub fn prune(&self, max_bytes: u64, max_files: usize) -> Result<PruneStats, StorageError> {
+        let entries = match fs::read_dir(&self.art_dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PruneStats::default());
+            }
+            Err(err) => {
+                return Err(StorageError::Io(format!("read art dir failed: {err}")));
+            }
+        };
+
+        let now = SystemTime::now();
+        let mut files: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if name.contains(".tmp.") {
+                if now.duration_since(modified).is_ok_and(|age| age >= STALE_TMP_AGE)
+                    && let Err(err) = fs::remove_file(&path)
+                {
+                    debug!(path = %path.display(), error = %err, "failed to remove stale temp art file");
+                }
+                continue;
+            }
+            let is_image = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "jpg" | "png" | "webp"));
+            let valid_stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(Self::is_valid_hash);
+            if !is_image || !valid_stem {
+                continue;
+            }
+            let size = meta.len();
+            total_bytes = total_bytes.saturating_add(size);
+            files.push((modified, path, size));
+        }
+
+        let mut remaining_files = files.len();
+        let mut remaining_bytes = total_bytes;
+        let mut removed_files = 0usize;
+        let mut removed_bytes = 0u64;
+
+        if remaining_bytes <= max_bytes && remaining_files <= max_files {
+            return Ok(PruneStats {
+                removed_files,
+                removed_bytes,
+                remaining_files,
+                remaining_bytes,
+            });
+        }
+
+        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (_mtime, path, size) in files {
+            if remaining_bytes <= max_bytes && remaining_files <= max_files {
+                break;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    remaining_files = remaining_files.saturating_sub(1);
+                    remaining_bytes = remaining_bytes.saturating_sub(size);
+                    removed_files += 1;
+                    removed_bytes = removed_bytes.saturating_add(size);
+                }
+                Err(err) => {
+                    debug!(path = %path.display(), error = %err, "failed to evict cached art file");
+                }
+            }
+        }
+
+        Ok(PruneStats {
+            removed_files,
+            removed_bytes,
+            remaining_files,
+            remaining_bytes,
+        })
     }
 }
 
@@ -183,6 +355,63 @@ mod tests {
 
         assert_eq!(cache.find_path("not-a-valid-hash"), None);
         assert_eq!(cache.find_path(&format!("../{hash1}")), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prunes_oldest_files_to_satisfy_byte_and_count_limits() {
+        let dir = unique_temp_dir("prune");
+        let cache = ArtCache::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mk = |name: &str, len: usize| {
+            let p = dir.join(name);
+            let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+            data.resize(len, 0);
+            fs::write(&p, data).unwrap();
+            p
+        };
+
+        let p1 = mk(&format!("{}.png", "1".repeat(64)), 100);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let p2 = mk(&format!("{}.png", "2".repeat(64)), 100);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let p3 = mk(&format!("{}.png", "3".repeat(64)), 100);
+
+        // Enforce byte limit (200 bytes -> evicts oldest p1).
+        let s1 = cache.prune(200, 10).unwrap();
+        assert_eq!(s1.removed_files, 1);
+        assert_eq!(s1.remaining_files, 2);
+        assert!(!p1.exists());
+        assert!(p2.exists());
+        assert!(p3.exists());
+
+        // Enforce file count limit (1 file -> evicts oldest remaining p2).
+        let s2 = cache.prune(10_000, 1).unwrap();
+        assert_eq!(s2.removed_files, 1);
+        assert_eq!(s2.remaining_files, 1);
+        assert!(!p2.exists());
+        assert!(p3.exists());
+
+        // Missing directory returns zero stats without error.
+        let missing = unique_temp_dir("missing");
+        assert_eq!(ArtCache::new(&missing).prune(100, 10).unwrap(), PruneStats::default());
+
+        // Fresh `.tmp.` files are preserved during prune.
+        let tmp_file = dir.join(format!("{}.png.tmp.1.1", "4".repeat(64)));
+        fs::write(&tmp_file, b"partial").unwrap();
+        let s3 = cache.prune(0, 0).unwrap();
+        assert_eq!(s3.remaining_files, 0);
+        assert!(tmp_file.exists());
+
+        // read_validated_bytes reads valid art and rejects invalid hashes.
+        let png = b"\x89PNG\r\n\x1a\nvalid-read";
+        let h = cache.store_bytes(png).unwrap().unwrap();
+        let (mime, bytes) = cache.read_validated_bytes(&h).unwrap().unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, png);
+        assert_eq!(cache.read_validated_bytes("../bad").unwrap(), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

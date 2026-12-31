@@ -25,6 +25,8 @@
             <span class="status-dot" aria-hidden="true"></span>
             <span class="status-text">Connecting</span>
           </div>
+          <button id="pause-toggle-btn" class="pill action-pill" type="button" aria-pressed="false">Pause</button>
+          <button id="manage-btn" class="pill action-pill" type="button">Manage</button>
           <button id="refresh-btn" class="pill icon-pill" type="button" title="Refresh" aria-label="Refresh analytics">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
@@ -97,17 +99,17 @@
 
       <section class="controls" aria-label="Filters">
         <div class="segmented" role="group" aria-label="Time range">
-          <button class="seg-btn" data-range="today" type="button">Today</button>
-          <button class="seg-btn active" data-range="7d" type="button">7D</button>
-          <button class="seg-btn" data-range="30d" type="button">30D</button>
-          <button class="seg-btn" data-range="all" type="button">All</button>
+          <button class="seg-btn" data-range="today" aria-pressed="false" type="button">Today</button>
+          <button class="seg-btn active" data-range="7d" aria-pressed="true" type="button">7D</button>
+          <button class="seg-btn" data-range="30d" aria-pressed="false" type="button">30D</button>
+          <button class="seg-btn" data-range="all" aria-pressed="false" type="button">All</button>
         </div>
 
         <div class="controls-right">
           <div id="source-filters" class="source-pills" role="group" aria-label="Source filter"></div>
           <div class="segmented" role="group" aria-label="Sort by">
-            <button class="seg-btn active" data-sort="plays" type="button">Plays</button>
-            <button class="seg-btn" data-sort="duration" type="button">Time</button>
+            <button class="seg-btn active" data-sort="plays" aria-pressed="true" type="button">Plays</button>
+            <button class="seg-btn" data-sort="duration" aria-pressed="false" type="button">Time</button>
           </div>
         </div>
       </section>
@@ -167,6 +169,93 @@
       <footer class="footer">
         <span id="notice">Local-only · 127.0.0.1 · Zero cloud sync</span>
       </footer>
+    </div>
+
+    <div id="manage-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="manage-modal-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="manage-modal-title">Manage library</h2>
+          <button id="manage-close-btn" class="pill icon-pill" type="button" aria-label="Close manage dialog">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="modal-tabs-row">
+          <div class="segmented" role="tablist" aria-label="Manage sections">
+            <button id="tab-btn-sources" class="seg-btn active" data-manage-tab="sources" role="tab" aria-selected="true" aria-controls="manage-tab-sources" tabindex="0" type="button">Sources</button>
+            <button id="tab-btn-hygiene" class="seg-btn" data-manage-tab="hygiene" role="tab" aria-selected="false" aria-controls="manage-tab-hygiene" tabindex="-1" type="button">Hidden &amp; Merged</button>
+            <button id="tab-btn-export" class="seg-btn" data-manage-tab="export" role="tab" aria-selected="false" aria-controls="manage-tab-export" tabindex="-1" type="button">Data &amp; Export</button>
+          </div>
+        </div>
+
+        <div class="modal-body">
+          <section id="manage-tab-sources" class="manage-section" role="tabpanel" aria-labelledby="tab-btn-sources">
+            <p class="modal-note">Control how each media app is tracked. Filter mode drops items outside optional min/max duration bounds (in seconds).</p>
+            <div id="rules-list" class="rules-list"></div>
+            <form id="add-rule-form" class="add-rule-form">
+              <input id="add-rule-app" class="text-input" type="text" maxlength="256" placeholder="Add app ID (e.g. Chrome, vlc.exe)" aria-label="App ID" />
+              <button id="add-rule-submit" class="pill action-pill" type="submit">Add rule</button>
+            </form>
+          </section>
+
+          <section id="manage-tab-hygiene" class="manage-section" role="tabpanel" aria-labelledby="tab-btn-hygiene" hidden>
+            <div class="hygiene-group">
+              <h3>Hidden tracks</h3>
+              <ul id="ignored-tracks-list" class="hygiene-list"></ul>
+            </div>
+            <div class="hygiene-group">
+              <h3>Merged tracks</h3>
+              <ul id="merged-tracks-list" class="hygiene-list"></ul>
+            </div>
+          </section>
+
+          <section id="manage-tab-export" class="manage-section" role="tabpanel" aria-labelledby="tab-btn-export" hidden>
+            <div class="export-summary">
+              <div class="stat-pill">
+                <span class="stat-label">Logged events</span>
+                <span id="export-events-count" class="stat-value">0</span>
+              </div>
+              <div class="stat-pill">
+                <span class="stat-label">Active tracks</span>
+                <span id="export-tracks-count" class="stat-value">0</span>
+              </div>
+            </div>
+            <p class="modal-note">Download a complete point-in-time snapshot of your local SQLite history. CSV exports neutralize spreadsheet formulas automatically.</p>
+            <div class="export-actions">
+              <a class="pill action-pill inverted-link" href="/api/export?format=json" download>Export JSON</a>
+              <a class="pill action-pill" href="/api/export?format=csv" download>Export CSV</a>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div id="merge-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="merge-modal-title">
+      <div class="modal-card modal-card-sm">
+        <div class="modal-head">
+          <h2 id="merge-modal-title">Merge track</h2>
+          <button id="merge-close-btn" class="pill icon-pill" type="button" aria-label="Close merge dialog">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-note">Merge <strong id="merge-source-label"></strong> into another track. Raw listening events stay untouched and you can unmerge anytime.</p>
+          <input id="merge-search-input" class="text-input search-input" type="search" placeholder="Search target tracks..." aria-label="Search target tracks" />
+          <ul id="merge-candidates" class="merge-list"></ul>
+          <div class="modal-footer-row">
+            <button id="merge-cancel-btn" class="pill action-pill" type="button">Cancel</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" hidden role="status" aria-live="polite">
+      <span id="toast-message"></span>
+      <button id="toast-action" class="toast-action-btn" type="button" hidden></button>
     </div>
 
     <script src="app.js"></script>

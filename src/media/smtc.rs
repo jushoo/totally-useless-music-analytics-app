@@ -1,17 +1,47 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 use crate::media::{MediaError, MediaWatcher};
 use crate::model::RawMediaSnapshot;
 use crate::storage::art::ArtCache;
 
+/// Bounded stream handle returned by [`SmtcWatcher::spawn_stream`].
+pub struct SmtcStream {
+    pub rx: Receiver<Option<RawMediaSnapshot>>,
+    stop: Arc<AtomicBool>,
+    wake_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SmtcStream {
+    /// Signal the SMTC watcher thread to wake and exit, then join it cleanly.
+    pub fn stop_and_join(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(wake) = self.wake_tx.take() {
+            let _ = wake.try_send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SmtcStream {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(wake) = self.wake_tx.take() {
+            let _ = wake.try_send(());
+        }
+    }
+}
+
 /// Windows System Media Transport Controls (SMTC) watcher.
 ///
 /// Subscribes to `SessionsChanged`, `MediaPropertiesChanged`, `PlaybackInfoChanged`,
 /// and `TimelinePropertiesChanged` on a dedicated MTA background thread and forwards
-/// snapshots over a Tokio unbounded channel.
+/// snapshots over a bounded Tokio channel.
 #[derive(Debug, Clone, Default)]
 pub struct SmtcWatcher {
     art_cache: Option<ArtCache>,
@@ -28,12 +58,9 @@ impl SmtcWatcher {
         }
     }
 
-    /// Spawn the background SMTC watcher thread and return a receiver of live snapshots.
-    pub fn spawn_stream(
-        art_cache: ArtCache,
-        stop: Arc<AtomicBool>,
-    ) -> UnboundedReceiver<Option<RawMediaSnapshot>> {
-        platform::spawn_stream(art_cache, stop)
+    /// Spawn the background SMTC watcher thread and return a bounded stream handle.
+    pub fn spawn_stream(art_cache: ArtCache) -> Result<SmtcStream, MediaError> {
+        platform::spawn_stream(art_cache)
     }
 }
 
@@ -54,6 +81,97 @@ const MAX_ART_RETRIES: u8 = 6;
 /// Minimum cooldown between retry attempts so event bursts do not exhaust retries instantly.
 #[cfg(any(target_os = "windows", test))]
 const MIN_ART_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_000);
+
+/// Maximum character lengths enforced on SMTC metadata strings at ingestion.
+#[cfg(any(target_os = "windows", test))]
+const MAX_SOURCE_APP_CHARS: usize = 256;
+#[cfg(any(target_os = "windows", test))]
+const MAX_TITLE_CHARS: usize = 512;
+#[cfg(any(target_os = "windows", test))]
+const MAX_ARTIST_CHARS: usize = 256;
+#[cfg(any(target_os = "windows", test))]
+const MAX_ALBUM_CHARS: usize = 256;
+
+/// Per-source timeout backoff settings for stalled media/thumbnail providers.
+#[cfg(any(target_os = "windows", test))]
+const MAX_CONSECUTIVE_TIMEOUTS: u8 = 2;
+#[cfg(any(target_os = "windows", test))]
+const SOURCE_TIMEOUT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(any(target_os = "windows", test))]
+const MAX_BACKOFF_ENTRIES: usize = 128;
+
+#[cfg(any(target_os = "windows", test))]
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Strip control and Unicode bidi override characters and truncate on a UTF-8 char boundary.
+#[cfg(any(target_os = "windows", test))]
+fn truncate_metadata(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && !is_bidi_control(c))
+        .take(max_chars)
+        .collect()
+}
+
+/// Tracks consecutive WinRT timeouts per normalized source app ID with bounded memory.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+struct SourceTimeoutBackoff {
+    entries: std::collections::HashMap<String, (u8, Option<std::time::Instant>)>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl SourceTimeoutBackoff {
+    fn prune_expired(&mut self, now: std::time::Instant) {
+        self.entries
+            .retain(|_, (count, until)| match until {
+                Some(deadline) => now < *deadline,
+                None => *count > 0,
+            });
+    }
+
+    fn is_cooling_down(&mut self, source_app: &str, now: std::time::Instant) -> bool {
+        let key = source_app.trim().to_ascii_lowercase();
+        if let Some((count, until)) = self.entries.get(&key).copied()
+            && let Some(deadline) = until
+        {
+            if now < deadline {
+                return true;
+            }
+            if count >= MAX_CONSECUTIVE_TIMEOUTS {
+                self.entries.remove(&key);
+            }
+        }
+        false
+    }
+
+    fn record_timeout(&mut self, source_app: &str, now: std::time::Instant) {
+        let key = source_app.trim().to_ascii_lowercase();
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_BACKOFF_ENTRIES {
+            self.prune_expired(now);
+            if self.entries.len() >= MAX_BACKOFF_ENTRIES {
+                // Drop non-cooling single-timeout entries first; otherwise evict one entry.
+                self.entries.retain(|_, (_, until)| until.is_some());
+                if self.entries.len() >= MAX_BACKOFF_ENTRIES
+                    && let Some(first_key) = self.entries.keys().next().cloned()
+                {
+                    self.entries.remove(&first_key);
+                }
+            }
+        }
+        let entry = self.entries.entry(key).or_insert((0, None));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= MAX_CONSECUTIVE_TIMEOUTS {
+            entry.1 = Some(now + SOURCE_TIMEOUT_COOLDOWN);
+        }
+    }
+
+    fn record_success(&mut self, source_app: &str) {
+        let key = source_app.trim().to_ascii_lowercase();
+        self.entries.remove(&key);
+    }
+}
 
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +197,7 @@ impl ArtCacheKey {
 enum ThumbnailFetch {
     Cached(String),
     RetryLater,
+    TimedOut,
     TerminalReject,
 }
 
@@ -143,7 +262,7 @@ impl ArtCacheState {
                 self.exhausted = false;
                 Some(hash)
             }
-            ThumbnailFetch::RetryLater => {
+            ThumbnailFetch::RetryLater | ThumbnailFetch::TimedOut => {
                 self.hash = None;
                 self.exhausted = attempt >= MAX_ART_RETRIES;
                 if self.exhausted {
@@ -168,9 +287,12 @@ mod platform {
     use std::sync::mpsc::{self, SyncSender};
     use std::time::{Duration, Instant};
 
-    use tokio::sync::mpsc::{self as tokio_mpsc, UnboundedReceiver};
+    use tokio::sync::mpsc as tokio_mpsc;
     use tracing::{debug, warn};
-    use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+    use windows::Foundation::{
+        AsyncOperationCompletedHandler, EventRegistrationToken, IAsyncOperation,
+        TypedEventHandler,
+    };
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession as SmtcSession,
         GlobalSystemMediaTransportControlsSessionManager as SmtcManager,
@@ -180,7 +302,10 @@ mod platform {
     use windows::Storage::Streams::DataReader;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
-    use super::{ArtCacheKey, ArtCacheState, ThumbnailFetch};
+    use super::{
+        ArtCacheKey, ArtCacheState, MAX_ALBUM_CHARS, MAX_ARTIST_CHARS, MAX_SOURCE_APP_CHARS,
+        MAX_TITLE_CHARS, SmtcStream, SourceTimeoutBackoff, ThumbnailFetch, truncate_metadata,
+    };
     use crate::media::MediaError;
     use crate::model::{PlaybackStatus, RawMediaSnapshot};
     use crate::storage::art::{ArtCache, MAX_ART_BYTES};
@@ -188,6 +313,10 @@ mod platform {
 
     pub const BACKEND_NAME: &str = "windows-smtc";
     const WAKE_INTERVAL: Duration = Duration::from_secs(2);
+    const MANAGER_TIMEOUT: Duration = Duration::from_secs(5);
+    const PROPS_TIMEOUT: Duration = Duration::from_millis(1_500);
+    const THUMBNAIL_TIMEOUT: Duration = Duration::from_millis(1_500);
+    const SNAPSHOT_CHANNEL_CAP: usize = 16;
 
     struct ComGuard(bool);
 
@@ -286,36 +415,52 @@ mod platform {
         let _com = ComGuard::init_mta()?;
         let manager = request_manager()?;
         let mut cached_art = ArtCacheState::default();
-        Ok(read_best_snapshot(&manager, art_cache, &mut cached_art))
+        let mut art_backoff = SourceTimeoutBackoff::default();
+        let mut props_backoff = SourceTimeoutBackoff::default();
+        Ok(read_best_snapshot(
+            &manager,
+            art_cache,
+            &mut cached_art,
+            &mut art_backoff,
+            &mut props_backoff,
+        ))
     }
 
-    pub fn spawn_stream(
-        art_cache: ArtCache,
-        stop: Arc<AtomicBool>,
-    ) -> UnboundedReceiver<Option<RawMediaSnapshot>> {
-        let (out_tx, out_rx) = tokio_mpsc::unbounded_channel();
+    pub fn spawn_stream(art_cache: ArtCache) -> Result<SmtcStream, MediaError> {
+        let (out_tx, out_rx) = tokio_mpsc::channel(SNAPSHOT_CHANNEL_CAP);
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let wake_thread = wake_tx.clone();
 
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("tumaa-smtc".to_string())
             .spawn(move || {
-                if let Err(err) = run_watcher_loop(art_cache, stop, out_tx) {
+                if let Err(err) = run_watcher_loop(art_cache, stop_thread, wake_thread, wake_rx, out_tx)
+                {
                     warn!("SMTC watcher exited with error: {err}");
                 }
             })
-            .expect("failed to spawn tumaa-smtc thread");
+            .map_err(|e| MediaError::Unavailable(format!("failed to spawn tumaa-smtc thread: {e}")))?;
 
-        out_rx
+        Ok(SmtcStream {
+            rx: out_rx,
+            stop,
+            wake_tx: Some(wake_tx),
+            handle: Some(handle),
+        })
     }
 
     fn run_watcher_loop(
         art_cache: ArtCache,
         stop: Arc<AtomicBool>,
-        out_tx: tokio_mpsc::UnboundedSender<Option<RawMediaSnapshot>>,
+        wake_tx: SyncSender<()>,
+        wake_rx: mpsc::Receiver<()>,
+        out_tx: tokio_mpsc::Sender<Option<RawMediaSnapshot>>,
     ) -> Result<(), MediaError> {
         let _com = ComGuard::init_mta()?;
         let manager = request_manager()?;
 
-        let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
         let sessions_changed = Arc::new(AtomicBool::new(true));
 
         let wake_sessions = wake_tx.clone();
@@ -331,6 +476,8 @@ mod platform {
 
         let mut subscriptions: Vec<SessionSubscription> = Vec::new();
         let mut cached_art = ArtCacheState::default();
+        let mut art_backoff = SourceTimeoutBackoff::default();
+        let mut props_backoff = SourceTimeoutBackoff::default();
         let mut last_sent: Option<Option<RawMediaSnapshot>> = None;
 
         while !stop.load(Ordering::Acquire) {
@@ -349,17 +496,26 @@ mod platform {
                 }
             }
 
-            let snap = read_best_snapshot(&manager, Some(&art_cache), &mut cached_art);
+            let snap = read_best_snapshot(
+                &manager,
+                Some(&art_cache),
+                &mut cached_art,
+                &mut art_backoff,
+                &mut props_backoff,
+            );
             let is_playing = snap
                 .as_ref()
                 .is_some_and(|s| s.status == PlaybackStatus::Playing);
             let changed = last_sent.as_ref() != Some(&snap);
 
             if changed || is_playing {
-                if out_tx.send(snap.clone()).is_err() {
-                    break;
+                match out_tx.try_send(snap.clone()) {
+                    Ok(()) => last_sent = Some(snap),
+                    Err(tokio_mpsc::error::TrySendError::Full(_)) => {
+                        debug!("SMTC snapshot channel full; dropping intermediate snapshot");
+                    }
+                    Err(tokio_mpsc::error::TrySendError::Closed(_)) => break,
                 }
-                last_sent = Some(snap);
             }
 
             let _ = wake_rx.recv_timeout(WAKE_INTERVAL);
@@ -373,8 +529,15 @@ mod platform {
     fn request_manager() -> Result<SmtcManager, MediaError> {
         let op = SmtcManager::RequestAsync()
             .map_err(|e| MediaError::Unavailable(format!("SMTC RequestAsync failed: {e}")))?;
-        op.get()
-            .map_err(|e| MediaError::Unavailable(format!("SMTC manager unavailable: {e}")))
+        match wait_async_with_timeout(&op, MANAGER_TIMEOUT) {
+            AsyncWaitResult::Ready(mgr) => Ok(mgr),
+            AsyncWaitResult::TimedOut => Err(MediaError::Unavailable(
+                "SMTC manager request timed out".to_string(),
+            )),
+            AsyncWaitResult::Failed => Err(MediaError::Unavailable(
+                "SMTC manager unavailable".to_string(),
+            )),
+        }
     }
 
     struct Candidate {
@@ -392,12 +555,14 @@ mod platform {
         manager: &SmtcManager,
         art_cache: Option<&ArtCache>,
         cached_art: &mut ArtCacheState,
+        art_backoff: &mut SourceTimeoutBackoff,
+        props_backoff: &mut SourceTimeoutBackoff,
     ) -> Option<RawMediaSnapshot> {
         let current_app = manager
             .GetCurrentSession()
             .ok()
             .and_then(|s| s.SourceAppUserModelId().ok())
-            .map(|h| h.to_string());
+            .map(|h| truncate_metadata(&h.to_string(), MAX_SOURCE_APP_CHARS));
 
         let sessions = manager.GetSessions().ok()?;
         let count = sessions.Size().ok()?;
@@ -409,7 +574,7 @@ mod platform {
             };
             let source_app = session
                 .SourceAppUserModelId()
-                .map(|h| h.to_string())
+                .map(|h| truncate_metadata(&h.to_string(), MAX_SOURCE_APP_CHARS))
                 .unwrap_or_default();
             let status = session
                 .GetPlaybackInfo()
@@ -417,24 +582,40 @@ mod platform {
                 .map(map_status)
                 .unwrap_or(PlaybackStatus::Unknown);
 
-            let props = session
-                .TryGetMediaPropertiesAsync()
-                .ok()
-                .and_then(|op| op.get().ok());
+            let check_now = Instant::now();
+            let props = if props_backoff.is_cooling_down(&source_app, check_now) {
+                None
+            } else {
+                match session.TryGetMediaPropertiesAsync() {
+                    Ok(op) => match wait_async_with_timeout(&op, PROPS_TIMEOUT) {
+                        AsyncWaitResult::Ready(p) => {
+                            props_backoff.record_success(&source_app);
+                            Some(p)
+                        }
+                        AsyncWaitResult::TimedOut => {
+                            debug!(source = ?source_app, "SMTC TryGetMediaPropertiesAsync timed out");
+                            props_backoff.record_timeout(&source_app, Instant::now());
+                            None
+                        }
+                        AsyncWaitResult::Failed => None,
+                    },
+                    Err(_) => None,
+                }
+            };
             let title = props
                 .as_ref()
                 .and_then(|p| p.Title().ok())
-                .map(|h| h.to_string())
+                .map(|h| truncate_metadata(&h.to_string(), MAX_TITLE_CHARS))
                 .unwrap_or_default();
             let artist = props
                 .as_ref()
                 .and_then(|p| p.Artist().ok())
-                .map(|h| h.to_string())
+                .map(|h| truncate_metadata(&h.to_string(), MAX_ARTIST_CHARS))
                 .unwrap_or_default();
             let album = props
                 .as_ref()
                 .and_then(|p| p.AlbumTitle().ok())
-                .map(|h| h.to_string())
+                .map(|h| truncate_metadata(&h.to_string(), MAX_ALBUM_CHARS))
                 .filter(|s| !s.trim().is_empty());
 
             let status_rank = match status {
@@ -482,14 +663,32 @@ mod platform {
 
         let (duration_ms, position_ms) = read_timeline(&best.session);
 
+        let now = Instant::now();
         let art_hash = if best.status == PlaybackStatus::Stopped {
             None
         } else if let Some(cache) = art_cache {
-            let key = ArtCacheKey::new(&best.source_app, &best.title, &best.artist);
-            cached_art.resolve(key, Instant::now(), || match best.props.as_ref() {
-                Some(p) => read_and_cache_thumbnail(p, cache),
-                None => ThumbnailFetch::RetryLater,
-            })
+            if art_backoff.is_cooling_down(&best.source_app, now) {
+                None
+            } else {
+                let key = ArtCacheKey::new(&best.source_app, &best.title, &best.artist);
+                let src = best.source_app.clone();
+                cached_art.resolve(key, now, || match best.props.as_ref() {
+                    Some(p) => {
+                        let outcome = read_and_cache_thumbnail(p, cache);
+                        match &outcome {
+                            ThumbnailFetch::TimedOut => {
+                                art_backoff.record_timeout(&src, Instant::now());
+                            }
+                            ThumbnailFetch::Cached(_) | ThumbnailFetch::TerminalReject => {
+                                art_backoff.record_success(&src);
+                            }
+                            ThumbnailFetch::RetryLater => {}
+                        }
+                        outcome
+                    }
+                    None => ThumbnailFetch::RetryLater,
+                })
+            }
         } else {
             None
         };
@@ -527,6 +726,37 @@ mod platform {
         }
     }
 
+    enum AsyncWaitResult<T> {
+        Ready(T),
+        TimedOut,
+        Failed,
+    }
+
+    fn wait_async_with_timeout<T>(op: &IAsyncOperation<T>, timeout: Duration) -> AsyncWaitResult<T>
+    where
+        T: windows::core::RuntimeType + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let handler = AsyncOperationCompletedHandler::new(move |_, _| {
+            let _ = tx.try_send(());
+            Ok(())
+        });
+        if op.SetCompleted(&handler).is_err() {
+            return AsyncWaitResult::Failed;
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(()) => match op.GetResults() {
+                Ok(val) => AsyncWaitResult::Ready(val),
+                Err(_) => AsyncWaitResult::Failed,
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = op.Cancel();
+                AsyncWaitResult::TimedOut
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => AsyncWaitResult::Failed,
+        }
+    }
+
     fn read_and_cache_thumbnail(props: &SmtcMediaProperties, cache: &ArtCache) -> ThumbnailFetch {
         let Some(thumb_ref) = props
             .Thumbnail()
@@ -542,12 +772,16 @@ mod platform {
         else {
             return ThumbnailFetch::RetryLater;
         };
-        let Some(stream) = stream_op
-            .get()
-            .inspect_err(|err| debug!(error = ?err, "SMTC thumbnail stream read failed"))
-            .ok()
-        else {
-            return ThumbnailFetch::RetryLater;
+        let stream = match wait_async_with_timeout(&stream_op, THUMBNAIL_TIMEOUT) {
+            AsyncWaitResult::Ready(s) => s,
+            AsyncWaitResult::TimedOut => {
+                debug!("SMTC thumbnail OpenReadAsync timed out");
+                return ThumbnailFetch::TimedOut;
+            }
+            AsyncWaitResult::Failed => {
+                debug!("SMTC thumbnail stream read failed");
+                return ThumbnailFetch::RetryLater;
+            }
         };
         let Some(size) = stream
             .Size()
@@ -584,12 +818,23 @@ mod platform {
         else {
             return ThumbnailFetch::RetryLater;
         };
-        let Some(loaded) = loaded_op
-            .get()
-            .inspect_err(|err| debug!(error = ?err, "SMTC thumbnail LoadAsync failed"))
-            .ok()
-        else {
-            return ThumbnailFetch::RetryLater;
+        let loaded_async: IAsyncOperation<u32> = match windows::core::Interface::cast(&loaded_op) {
+            Ok(op) => op,
+            Err(err) => {
+                debug!(error = ?err, "SMTC thumbnail LoadAsync cast failed");
+                return ThumbnailFetch::RetryLater;
+            }
+        };
+        let loaded = match wait_async_with_timeout(&loaded_async, THUMBNAIL_TIMEOUT) {
+            AsyncWaitResult::Ready(n) => n,
+            AsyncWaitResult::TimedOut => {
+                debug!("SMTC thumbnail LoadAsync timed out");
+                return ThumbnailFetch::TimedOut;
+            }
+            AsyncWaitResult::Failed => {
+                debug!("SMTC thumbnail LoadAsync failed");
+                return ThumbnailFetch::RetryLater;
+            }
         };
         if loaded == 0 || loaded != size as u32 {
             debug!(loaded, expected = size, "SMTC thumbnail stream truncated or empty");
@@ -614,8 +859,8 @@ mod platform {
             Ok(Some(hash)) => ThumbnailFetch::Cached(hash),
             Ok(None) => ThumbnailFetch::TerminalReject,
             Err(err) => {
-                debug!(error = ?err, "failed to cache album art thumbnail");
-                ThumbnailFetch::TerminalReject
+                debug!(error = ?err, "failed to cache album art thumbnail; will retry");
+                ThumbnailFetch::RetryLater
             }
         }
     }
@@ -635,8 +880,9 @@ mod platform {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use tokio::sync::mpsc::{self, UnboundedReceiver};
+    use tokio::sync::mpsc;
 
+    use super::SmtcStream;
     use crate::media::MediaError;
     use crate::model::RawMediaSnapshot;
     use crate::storage::art::ArtCache;
@@ -647,12 +893,14 @@ mod platform {
         Ok(None)
     }
 
-    pub fn spawn_stream(
-        _art_cache: ArtCache,
-        _stop: Arc<AtomicBool>,
-    ) -> UnboundedReceiver<Option<RawMediaSnapshot>> {
-        let (_tx, rx) = mpsc::unbounded_channel();
-        rx
+    pub fn spawn_stream(_art_cache: ArtCache) -> Result<SmtcStream, MediaError> {
+        let (_tx, rx) = mpsc::channel(1);
+        Ok(SmtcStream {
+            rx,
+            stop: Arc::new(AtomicBool::new(false)),
+            wake_tx: None,
+            handle: None,
+        })
     }
 }
 
@@ -777,5 +1025,50 @@ mod tests {
             Some(hash)
         );
         assert_eq!(calls, 2 + MAX_ART_RETRIES as usize);
+    }
+
+    #[test]
+    fn truncates_metadata_on_utf8_boundaries_and_strips_controls_and_bidi() {
+        assert_eq!(truncate_metadata("Hello\0\x1b[31m\n\r\tWorld", 50), "Hello[31mWorld");
+        assert_eq!(truncate_metadata("abc\u{202E}def\u{2066}ghi", 50), "abcdefghi");
+        assert_eq!(truncate_metadata("abcdef", 4), "abcd");
+        assert_eq!(truncate_metadata("🎵🎶🎼🎧", 2), "🎵🎶");
+        assert_eq!(truncate_metadata("日本語テスト", 3), "日本語");
+    }
+
+    #[test]
+    fn caps_timeout_backoff_map_size() {
+        let mut backoff = SourceTimeoutBackoff::default();
+        let t0 = Instant::now();
+        for i in 0..(MAX_BACKOFF_ENTRIES + 50) {
+            backoff.record_timeout(&format!("app-{i}"), t0);
+        }
+        assert!(backoff.entries.len() <= MAX_BACKOFF_ENTRIES);
+    }
+
+    #[test]
+    fn backs_off_source_after_consecutive_timeouts_and_resets() {
+        let mut backoff = SourceTimeoutBackoff::default();
+        let t0 = Instant::now();
+
+        assert!(!backoff.is_cooling_down("Chrome", t0));
+        backoff.record_timeout("Chrome", t0);
+        assert!(!backoff.is_cooling_down("Chrome", t0));
+
+        // Second consecutive timeout triggers cooldown.
+        backoff.record_timeout("chrome", t0 + Duration::from_secs(1));
+        assert!(backoff.is_cooling_down("Chrome", t0 + Duration::from_secs(10)));
+
+        // Cooldown expires after SOURCE_TIMEOUT_COOLDOWN.
+        assert!(!backoff.is_cooling_down(
+            "Chrome",
+            t0 + Duration::from_secs(1) + SOURCE_TIMEOUT_COOLDOWN
+        ));
+
+        // Success clears timeout count immediately.
+        backoff.record_timeout("Edge", t0);
+        backoff.record_success("EDGE");
+        backoff.record_timeout("Edge", t0);
+        assert!(!backoff.is_cooling_down("Edge", t0));
     }
 }

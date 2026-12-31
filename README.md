@@ -1,6 +1,6 @@
 # TUMAA
 
-**Totally Useless Music Analytics App** — a local-first Windows background tracker and `localhost` web dashboard (system tray daemon up next!) that quietly keeps tabs on whatever you're listening to across Spotify, YouTube, browsers, and desktop media players.
+**Totally Useless Music Analytics App** — a local-first Windows background system tray daemon and `localhost` web dashboard that quietly keeps tabs on whatever you're listening to across Spotify, YouTube, browsers, and desktop media players.
 
 Look, before you get your hopes up or start reading the source code with actual engineering standards, let's get something out of the way right now.
 
@@ -22,9 +22,9 @@ TUMAA stays on your machine, talks straight to Windows' built-in media controls,
 
 ---
 
-## What Actually Works Right Now (Phases 1 & 2 — Silent Logger + Localhost Dashboard)
+## What Actually Works Right Now (Phases 1–3 — Silent System Tray Daemon + Dashboard + Library Hygiene)
 
-Current status on this branch: **the background logger AND the live monochrome browser dashboard both work.** The native Windows system tray icon is up next, so for now you launch it from a terminal like a civilized-ish gremlin and immediately pretend it's a sleek native app in your browser.
+Current status on this branch: **the silent Windows system tray daemon, the live monochrome browser dashboard, and reversible library-hygiene controls all work.** Double-click `tumaa.exe` in release mode and it quietly parks a little monochrome vinyl icon in your notification area with no terminal window haunting your taskbar.
 
 ### Playback Capture & Session Tracking
 - **Zero-API-Key Windows SMTC Capture:** Hooks into Windows System Media Transport Controls (`GlobalSystemMediaTransportControlsSessionManager`) to watch Spotify, YouTube, YouTube Music, Chrome, Edge, Firefox, VLC, foobar2000, and pretty much anything else Windows sees playing audio.
@@ -48,8 +48,17 @@ Current status on this branch: **the background logger AND the live monochrome b
   - Scrubs trailing clutter like `(Official Video)`, `(Official Music Video)`, `[Lyrics]`, `(HD)`, `(4K)`, `(Remastered 2011)`, and friends—while keeping meaningful qualifiers like `(Live)` separate.
   - **Never overwrites raw history:** Original `raw_title`, `raw_artist`, and `raw_album` are preserved verbatim in `play_events`.
 - **Bundled SQLite in WAL Mode:** Stored locally at `%APPDATA%\tumaa\tumaa.db` (zero external DLL setup; overrideable with `TUMAA_DATA_DIR`). Kept outside synced OneDrive folders on purpose because OneDrive touching a live SQLite WAL file is a horror movie.
-- **Offline Album Art Cache:** Pulls thumbnails from SMTC, hashes them with **BLAKE3**, and stores each unique cover once in `%APPDATA%\tumaa\art\`.
-- **CLI Commands Ready Today:** `watch`, `serve`, `status`, `recent [N]`, and `help` (plus `-p` / `--port <PORT>` and `TUMAA_PORT`).
+- **Offline Album Art Cache:** Pulls thumbnails from SMTC (with timed WinRT reads and per-source timeout backoff), hashes them with **BLAKE3**, stores each unique cover once in `%APPDATA%\tumaa\art\`, rejects symlinks, and prunes oldest files above a `250 MiB` / `2,500`-file soft quota hourly (plus stale `.tmp.` leftovers).
+- **CLI Commands Ready Today:** `tray` (default on Windows), `watch`, `serve`, `status`, `recent [N]`, and `help` (plus `-p` / `--port <PORT>` and `TUMAA_PORT`).
+
+### System Tray Daemon & Library Hygiene (Phase 3)
+- **Native Windows System Tray Icon:** Procedural monochrome vinyl icon with `Open Dashboard` (also on left-click), `Pause / Resume Tracking`, `Launch at Windows Login`, and `Quit TUMAA` (flushes the active session cleanly before exiting).
+- **No Console Window in Release Builds:** Uses `windows_subsystem = "windows"` in release builds while calling `AttachConsole` for explicit CLI subcommands (`status`, `recent`, `watch`, `serve`, `help`).
+- **Single-Instance Guard:** Uses a `data_dir`-scoped `Local\TUMAA-SingleInstance-<hash>` mutex and atomic `%APPDATA%\tumaa\runtime.port` so launching a second copy opens the existing dashboard tab and exits `0`.
+- **Optional Launch at Windows Login:** Toggles `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TUMAA` with a quoted executable path.
+- **Reversible Library Hygiene:** Hide tracks ("Not Music") with a 6-second Undo toast, restore hidden tracks, merge duplicates (flat 1-hop `merged_into_track_id`) and unmerge anytime, and edit per-app `source_rules` (`track` / `filter` / `ignore` + duration bounds) live from the **Manage** modal.
+- **JSON & CSV Exports (`/api/export`):** Download a point-in-time snapshot as JSON or RFC 4180 CSV with automatic spreadsheet formula-injection neutralization.
+- **Mutation Security:** All `POST`/`PUT`/`DELETE`/`PATCH` endpoints require `X-Tumaa-Request: 1`, JSON `Content-Type` when sending a body, single-value headers (duplicates rejected), `Cache-Control: no-store`, concurrency caps, and a `64 KiB` body limit on top of loopback `Host`/`Origin`/`Sec-Fetch-Site` checks.
 
 ### Localhost HTTP API & Monochrome Dashboard (Phase 2)
 - **Embedded Axum Server (`127.0.0.1:8742`):** Static assets are baked straight into the single `.exe` via `rust-embed`—reuse the browser you already have open instead of shipping another 600 MB Chromium instance. Automatically falls back to the next free loopback port if `8742` is busy or Windows gets moody, and supports `--port <PORT>` / `TUMAA_PORT`.
@@ -74,14 +83,14 @@ The author swears he's going to prompt his way through the rest of these. Probab
 - [x] **Minimalist Offline UI & Security Hardening:** Round minimalist black-and-white interface with a light/dark theme toggle, zero external fonts/CDNs/trackers, anti-DNS-rebinding middleware, and strict security headers.
 
 ### Phase 3 — System Tray Daemon & Library Hygiene
-- [ ] **Native Windows System Tray Icon:** `Open Dashboard`, `Pause / Resume Tracking`, and `Quit` (flushes the active session cleanly before exiting).
-- [ ] **No Console Window in Release Builds:** Runs silently in the background without an ugly black terminal window haunting your taskbar.
-- [ ] **Single-Instance Guard:** Prevents launching two copies of the daemon to fight to the death over port `8742`.
-- [ ] **Optional "Launch at Windows Login" Toggle:** Set it once and forget it exists until you feel like judging your own taste.
-- [ ] **"Mark as Not Music / Ignore" Button:** Retroactively hides podcasts, memes, and accidental noise from leaderboards without deleting raw history.
-- [ ] **Manual Track Merge:** Reversibly combine duplicate tracks with weird cross-app metadata (`merged_into_track_id` coalescing).
-- [ ] **Source Rules Editor in the UI:** Configure `track` / `filter` / `ignore` and duration caps per app without touching raw SQL.
-- [ ] **Full Data Exports (`/api/export`):** Download your entire listening history as **JSON** or **CSV** whenever you want.
+- [x] **Native Windows System Tray Icon:** `Open Dashboard`, `Pause / Resume Tracking`, and `Quit` (flushes the active session cleanly before exiting).
+- [x] **No Console Window in Release Builds:** Runs silently in the background without an ugly black terminal window haunting your taskbar.
+- [x] **Single-Instance Guard:** Prevents launching two copies of the daemon to fight to the death over port `8742`.
+- [x] **Optional "Launch at Windows Login" Toggle:** Set it once and forget it exists until you feel like judging your own taste.
+- [x] **"Mark as Not Music / Ignore" Button:** Retroactively hides podcasts, memes, and accidental noise from leaderboards without deleting raw history.
+- [x] **Manual Track Merge:** Reversibly combine duplicate tracks with weird cross-app metadata (`merged_into_track_id` coalescing).
+- [x] **Source Rules Editor in the UI:** Configure `track` / `filter` / `ignore` and duration caps per app without touching raw SQL.
+- [x] **Full Data Exports (`/api/export`):** Download your entire listening history as **JSON** or **CSV** whenever you want.
 
 ### Phase 4 — Peak "Totally Useless" Analytics
 - [ ] **Daily Listening Heatmap & 24-Hour Clock:** A GitHub-style contribution grid plus an hourly breakdown so you can stare directly at your 3 AM life choices.
@@ -100,23 +109,24 @@ The author swears he's going to prompt his way through the rest of these. Probab
 
 ```text
 src/
-  main.rs          CLI entrypoint (watch, serve, status, recent, help, --port)
+  main.rs          CLI entrypoint (tray, watch, serve, status, recent, help, --port)
   lib.rs           Library exports
-  config.rs        Loopback bind (127.0.0.1:8742 / TUMAA_PORT), data paths, thresholds
-  model.rs         Core media snapshot, canonical track, play event, and source rule types
+  config.rs        Loopback bind (127.0.0.1:8742 / TUMAA_PORT), data paths, runtime.port, thresholds
+  autostart.rs     HKCU\...\Run "Launch at Windows Login" toggle (Windows)
+  model.rs         Core media snapshot, canonical track, play event, export snapshot, and source rule types
   normalize.rs     Cross-app title/artist cleanup and canonical key generation
   tracker.rs       Active-time session state machine, loop detector, ad & browser filters
   media/
     mod.rs         MediaWatcher trait and play/skip/partial classifier
-    smtc.rs        Live Windows SMTC playback watcher & thumbnail reader
+    smtc.rs        Live Windows SMTC playback watcher, timed thumbnail reads, metadata caps
   storage/
-    mod.rs         EventStore trait
+    mod.rs         EventStore trait and typed StorageError
     schema.sql     SQLite schema (tracks, play_events, source_rules, schema_migrations)
-    sqlite.rs      Bundled SQLite persistence, WAL mode, analytics queries, 1-hop merge_tracks
-    art.rs         BLAKE3 content-addressed local album art cache
+    sqlite.rs      Bundled SQLite persistence, WAL mode, analytics, hygiene, and export queries
+    art.rs         BLAKE3 content-addressed local album art cache with disk quota pruning
   analytics.rs     Time ranges, ranking modes, and leaderboard/recent row types
-  web/mod.rs       Axum HTTP API, SSE stream, embedded assets, and loopback security middleware
-  tray.rs          System tray action and handle placeholders (Phase 3)
+  web/mod.rs       Axum HTTP API, SSE stream, CSRF/loopback middleware, CSV/JSON export, embedded assets
+  tray.rs          Windows STA system tray daemon, single-instance mutex, and console attach
 web/               Offline round minimalist black-and-white dashboard assets
 ```
 
@@ -133,7 +143,13 @@ cargo check
 # Run the unit tests (yes, there are actual tests—don't look so shocked)
 cargo test
 
-# Watch Windows SMTC playback AND serve the live dashboard at http://127.0.0.1:8742
+# Build the silent Windows release binary (no console window when launched directly)
+cargo build --release
+
+# Launch the system tray daemon directly (default command on Windows)
+cargo run
+
+# Watch Windows SMTC playback AND serve the live dashboard in foreground
 cargo run -- watch
 
 # Browse your existing history without starting SMTC capture

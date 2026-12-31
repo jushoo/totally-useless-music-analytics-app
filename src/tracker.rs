@@ -120,6 +120,19 @@ impl SessionTracker {
         now: Instant,
         unix_now: i64,
     ) -> Option<CompletedSession> {
+        self.on_snapshot_with_rule(snapshot, None, now, unix_now)
+    }
+
+    /// Process a media snapshot alongside an optional matching [`SourceRule`].
+    ///
+    /// Explicit `Track` or `Filter` rules override the default hardcoded browser duration cap.
+    pub fn on_snapshot_with_rule(
+        &mut self,
+        snapshot: Option<RawMediaSnapshot>,
+        rule: Option<&SourceRule>,
+        now: Instant,
+        unix_now: i64,
+    ) -> Option<CompletedSession> {
         if self.tracking_paused {
             return None;
         }
@@ -128,9 +141,17 @@ impl SessionTracker {
             return self.flush(now, unix_now);
         };
 
+        if !snapshot_allowed_by_rule(&snap, rule) {
+            return self.flush(now, unix_now);
+        }
+
+        let explicit_rule = matches!(
+            rule.map(|r| r.mode),
+            Some(SourceRuleMode::Track | SourceRuleMode::Filter)
+        );
         if snap.title.trim().is_empty()
             || is_ad_snapshot(&snap)
-            || self.exceeds_browser_cap(&snap)
+            || (!explicit_rule && self.exceeds_browser_cap(&snap))
         {
             return self.flush(now, unix_now);
         }
@@ -639,6 +660,65 @@ mod tests {
         };
         assert!(snapshot_allowed_by_rule(&short_video, Some(&filter_rule)));
         assert!(!snapshot_allowed_by_rule(&long_video, Some(&filter_rule)));
+
+        // Exact boundaries and missing duration.
+        let min_exact = snap("Chrome", "Min", "Artist", PlaybackStatus::Playing, Some(30_000), Some(0));
+        let max_exact = snap("Chrome", "Max", "Artist", PlaybackStatus::Playing, Some(600_000), Some(0));
+        let no_dur = snap("Chrome", "Live", "Artist", PlaybackStatus::Playing, None, Some(0));
+        assert!(snapshot_allowed_by_rule(&min_exact, Some(&filter_rule)));
+        assert!(snapshot_allowed_by_rule(&max_exact, Some(&filter_rule)));
+        assert!(snapshot_allowed_by_rule(&no_dur, Some(&filter_rule)));
+    }
+
+    #[test]
+    fn explicit_track_and_filter_rules_override_browser_cap() {
+        let mut tracker = SessionTracker::new(AppConfig::default());
+        let t0 = Instant::now();
+        let long_chrome = snap(
+            "Chrome",
+            "30 Min Set",
+            "DJ",
+            PlaybackStatus::Playing,
+            Some(1_800_000),
+            Some(0),
+        );
+
+        let track_rule = SourceRule {
+            source_app: "Chrome".to_string(),
+            mode: SourceRuleMode::Track,
+            max_duration_secs: None,
+            min_duration_secs: None,
+        };
+        tracker.on_snapshot_with_rule(Some(long_chrome.clone()), Some(&track_rule), t0, 100);
+        assert!(tracker.active_session().is_some());
+        let done = tracker.flush(t0 + Duration::from_secs(40), 140).unwrap();
+        assert_eq!(done.outcome, PlayOutcome::Played);
+
+        let filter_rule = SourceRule {
+            source_app: "Chrome".to_string(),
+            mode: SourceRuleMode::Filter,
+            max_duration_secs: Some(3_600),
+            min_duration_secs: Some(30),
+        };
+        tracker.on_snapshot_with_rule(Some(long_chrome), Some(&filter_rule), t0 + Duration::from_secs(50), 150);
+        assert!(tracker.active_session().is_some());
+
+        let too_long = snap(
+            "Chrome",
+            "70 Min Essay",
+            "Channel",
+            PlaybackStatus::Playing,
+            Some(4_200_000),
+            Some(0),
+        );
+        let flushed = tracker.on_snapshot_with_rule(
+            Some(too_long),
+            Some(&filter_rule),
+            t0 + Duration::from_secs(85),
+            185,
+        );
+        assert!(flushed.is_some());
+        assert!(tracker.active_session().is_none());
     }
 
     #[test]
