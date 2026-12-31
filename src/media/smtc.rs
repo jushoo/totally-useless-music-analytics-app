@@ -47,6 +47,45 @@ impl MediaWatcher for SmtcWatcher {
     }
 }
 
+/// Maximum thumbnail fetch attempts for a single track when SMTC returns no image yet.
+#[cfg(any(target_os = "windows", test))]
+const MAX_ART_RETRIES: u8 = 6;
+
+#[cfg(any(target_os = "windows", test))]
+type ArtCacheKey = (String, String, String, Option<String>);
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+struct ArtCacheState {
+    key: Option<ArtCacheKey>,
+    hash: Option<String>,
+    attempts: u8,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ArtCacheState {
+    fn resolve<F>(&mut self, key: ArtCacheKey, fetch: F) -> Option<String>
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        let same_key = self.key.as_ref() == Some(&key);
+        if same_key && (self.hash.is_some() || self.attempts >= MAX_ART_RETRIES) {
+            return self.hash.clone();
+        }
+
+        let attempts = if same_key {
+            self.attempts.saturating_add(1)
+        } else {
+            1
+        };
+        let hash = fetch();
+        self.key = Some(key);
+        self.hash = hash.clone();
+        self.attempts = attempts;
+        hash
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use std::sync::Arc;
@@ -66,6 +105,7 @@ mod platform {
     use windows::Storage::Streams::DataReader;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
+    use super::ArtCacheState;
     use crate::media::MediaError;
     use crate::model::{PlaybackStatus, RawMediaSnapshot};
     use crate::storage::art::ArtCache;
@@ -104,11 +144,6 @@ mod platform {
                 unsafe { CoUninitialize() };
             }
         }
-    }
-
-    struct CachedArt {
-        key: (String, String, String, Option<String>),
-        hash: Option<String>,
     }
 
     struct SessionSubscription {
@@ -176,7 +211,7 @@ mod platform {
     pub fn snapshot_once(art_cache: Option<&ArtCache>) -> Result<Option<RawMediaSnapshot>, MediaError> {
         let _com = ComGuard::init_mta()?;
         let manager = request_manager()?;
-        let mut cached_art = None;
+        let mut cached_art = ArtCacheState::default();
         Ok(read_best_snapshot(&manager, art_cache, &mut cached_art))
     }
 
@@ -221,7 +256,7 @@ mod platform {
             .map_err(|e| MediaError::Unavailable(format!("SessionsChanged subscribe failed: {e}")))?;
 
         let mut subscriptions: Vec<SessionSubscription> = Vec::new();
-        let mut cached_art: Option<CachedArt> = None;
+        let mut cached_art = ArtCacheState::default();
         let mut last_sent: Option<Option<RawMediaSnapshot>> = None;
 
         while !stop.load(Ordering::Acquire) {
@@ -282,7 +317,7 @@ mod platform {
     fn read_best_snapshot(
         manager: &SmtcManager,
         art_cache: Option<&ArtCache>,
-        cached_art: &mut Option<CachedArt>,
+        cached_art: &mut ArtCacheState,
     ) -> Option<RawMediaSnapshot> {
         let current_app = manager
             .GetCurrentSession()
@@ -376,18 +411,11 @@ mod platform {
                 best.artist.clone(),
                 best.album.clone(),
             );
-            if let Some(prev) = cached_art.as_ref()
-                && prev.key == key
-            {
-                prev.hash.clone()
-            } else {
-                let hash = best
-                    .props
+            cached_art.resolve(key, || {
+                best.props
                     .as_ref()
-                    .and_then(|p| read_and_cache_thumbnail(p, cache));
-                *cached_art = Some(CachedArt { key, hash: hash.clone() });
-                hash
-            }
+                    .and_then(|p| read_and_cache_thumbnail(p, cache))
+            })
         } else {
             None
         };
@@ -426,16 +454,43 @@ mod platform {
     }
 
     fn read_and_cache_thumbnail(props: &SmtcMediaProperties, cache: &ArtCache) -> Option<String> {
-        let thumb_ref = props.Thumbnail().ok()?;
-        let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
-        let size = stream.Size().ok()?;
+        let thumb_ref = match props.Thumbnail() {
+            Ok(r) => r,
+            Err(err) => {
+                debug!("SMTC thumbnail unavailable: {err}");
+                return None;
+            }
+        };
+        let stream_op = match thumb_ref.OpenReadAsync() {
+            Ok(op) => op,
+            Err(err) => {
+                debug!("SMTC thumbnail OpenReadAsync failed: {err}");
+                return None;
+            }
+        };
+        let stream = match stream_op.get() {
+            Ok(s) => s,
+            Err(err) => {
+                debug!("SMTC thumbnail stream read failed: {err}");
+                return None;
+            }
+        };
+        let size = match stream.Size() {
+            Ok(sz) => sz,
+            Err(err) => {
+                debug!("SMTC thumbnail Size() failed: {err}");
+                return None;
+            }
+        };
         if size == 0 || size > MAX_ART_BYTES {
+            debug!(size, "SMTC thumbnail skipped due to empty or oversized stream");
             return None;
         }
         let input = stream.GetInputStreamAt(0).ok()?;
         let reader = DataReader::CreateDataReader(&input).ok()?;
         let loaded = reader.LoadAsync(size as u32).ok()?.get().ok()? as usize;
         if loaded == 0 {
+            debug!("SMTC thumbnail LoadAsync returned 0 bytes");
             return None;
         }
         let mut bytes = vec![0u8; loaded];
@@ -467,6 +522,7 @@ mod platform {
 
     use tokio::sync::mpsc::{self, UnboundedReceiver};
 
+    use super::ArtCacheState;
     use crate::media::MediaError;
     use crate::model::RawMediaSnapshot;
     use crate::storage::art::ArtCache;
@@ -483,5 +539,79 @@ mod platform {
     ) -> UnboundedReceiver<Option<RawMediaSnapshot>> {
         let (_tx, rx) = mpsc::unbounded_channel();
         rx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(title: &str) -> ArtCacheKey {
+        (
+            "Spotify.exe".to_string(),
+            title.to_string(),
+            "NewJeans".to_string(),
+            Some("New Jeans".to_string()),
+        )
+    }
+
+    #[test]
+    fn retries_missing_thumbnail_and_caches_once_available() {
+        let mut state = ArtCacheState::default();
+        let mut calls = 0;
+
+        // First two attempts return None (Spotify hasn't loaded cover yet).
+        assert_eq!(state.resolve(key("Attention"), || { calls += 1; None }), None);
+        assert_eq!(state.resolve(key("Attention"), || { calls += 1; None }), None);
+        assert_eq!(calls, 2);
+
+        // Third attempt succeeds and caches the hash.
+        let hash = "a".repeat(64);
+        assert_eq!(
+            state.resolve(key("Attention"), || {
+                calls += 1;
+                Some(hash.clone())
+            }),
+            Some(hash.clone())
+        );
+        assert_eq!(calls, 3);
+
+        // Subsequent calls return the cached hash without re-fetching.
+        assert_eq!(
+            state.resolve(key("Attention"), || {
+                calls += 1;
+                Some("b".repeat(64))
+            }),
+            Some(hash)
+        );
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn stops_retrying_after_max_attempts_and_resets_on_new_track() {
+        let mut state = ArtCacheState::default();
+        let mut calls = 0;
+
+        for _ in 0..(MAX_ART_RETRIES + 4) {
+            assert_eq!(
+                state.resolve(key("Coverless"), || {
+                    calls += 1;
+                    None
+                }),
+                None
+            );
+        }
+        assert_eq!(calls, MAX_ART_RETRIES as usize);
+
+        // Switching tracks resets attempts immediately.
+        let hash = "c".repeat(64);
+        assert_eq!(
+            state.resolve(key("Hype Boy"), || {
+                calls += 1;
+                Some(hash.clone())
+            }),
+            Some(hash)
+        );
+        assert_eq!(calls, MAX_ART_RETRIES as usize + 1);
     }
 }
