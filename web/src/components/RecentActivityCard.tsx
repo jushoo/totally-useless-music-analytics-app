@@ -45,22 +45,24 @@ export function RecentActivityCard(props: RecentActivityCardProps) {
           }
         >
           <ol class="m-0 flex list-none flex-col gap-1.5 p-0">
-            <For each={props.rows}>
+            <For each={props.rows} keyed={(row) => row.event_id}>
               {(row) => (
                 <li class="grid grid-cols-[70px_minmax(0,1fr)_auto] items-center gap-3 rounded-[14px] px-2.5 py-2 transition-colors duration-150 hover:bg-secondary md:grid-cols-[74px_minmax(0,1fr)_auto_auto]">
                   <Badge
-                    variant={row.outcome === "played" ? "default" : "secondary"}
+                    variant={
+                      row().outcome === "played" ? "default" : "secondary"
+                    }
                     class={cn(
                       "h-auto w-full justify-center rounded-full px-2.5 py-1 text-[0.74rem] font-medium capitalize",
-                      row.outcome !== "played" && "text-muted-foreground",
+                      row().outcome !== "played" && "text-muted-foreground",
                     )}
                   >
-                    {row.outcome}
+                    {row().outcome}
                   </Badge>
 
                   <div class="min-w-0 truncate text-[0.86rem]">
-                    <span>{row.title}</span>
-                    <Show when={row.artist}>
+                    <span>{row().title}</span>
+                    <Show when={row().artist}>
                       {(artist) => (
                         <span class="text-muted-foreground">
                           {` · ${artist()}`}
@@ -70,11 +72,11 @@ export function RecentActivityCard(props: RecentActivityCardProps) {
                   </div>
 
                   <span class="hidden whitespace-nowrap text-[0.76rem] text-muted-foreground tabular-nums md:inline">
-                    {prettySource(row.source_app)}
+                    {prettySource(row().source_app)}
                   </span>
 
                   <span class="whitespace-nowrap text-[0.76rem] text-muted-foreground tabular-nums">
-                    {`${formatDuration(row.listened_ms)} · ${formatRelative(row.ended_at_unix)}`}
+                    {`${formatDuration(row().listened_ms)} · ${formatRelative(row().ended_at_unix)}`}
                   </span>
                 </li>
               )}

@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onSettled } from "solid-js";
+import { createEffect, createMemo, createSignal, onSettled } from "solid-js";
 
 import { FilterBar } from "~/components/FilterBar";
 import { Header } from "~/components/Header";
@@ -48,8 +48,10 @@ export function App() {
     null,
   );
   const [isLoading, setIsLoading] = createSignal<boolean>(true);
-  const [statusMode, setStatusMode] = createSignal<ConnectionMode>("connecting");
-  const [statusLabel, setStatusLabel] = createSignal<string>("Connecting");
+  const [sseOpen, setSseOpen] = createSignal<boolean>(false);
+  const [connPhase, setConnPhase] = createSignal<
+    "connecting" | "online" | "reconnecting" | "offline"
+  >("connecting");
   const [notice, setNotice] = createSignal<string>(DEFAULT_NOTICE);
 
   const [manageOpen, setManageOpen] = createSignal<boolean>(false);
@@ -65,10 +67,30 @@ export function App() {
   const [tickNowMs, setTickNowMs] = createSignal<number>(Date.now());
   const [tickPerfMs, setTickPerfMs] = createSignal<number>(performance.now());
 
-  let sseOpen = false;
-  let connected = false;
-  let initialFetchDone = false;
   let leaderboardReqId = 0;
+  let needsResyncOnOpen = false;
+
+  const statusInfo = createMemo<{ mode: ConnectionMode; label: string }>(() => {
+    const phase = connPhase();
+    if (trackingPaused()) {
+      return phase === "offline"
+        ? { mode: "offline", label: "Offline" }
+        : { mode: "paused", label: "Paused" };
+    }
+    if (sseOpen()) {
+      return { mode: "live", label: "Live" };
+    }
+    if (phase === "reconnecting") {
+      return { mode: "offline", label: "Reconnecting" };
+    }
+    if (phase === "online") {
+      return { mode: "connected", label: "Connected" };
+    }
+    if (phase === "connecting") {
+      return { mode: "connecting", label: "Connecting" };
+    }
+    return { mode: "offline", label: "Offline" };
+  });
 
   const showToast = (
     message: string,
@@ -82,26 +104,6 @@ export function App() {
       onAction,
       durationMs: actionLabel ? 6000 : 3200,
     });
-  };
-
-  const syncStatusUi = () => {
-    if (!connected && !sseOpen) {
-      setStatusMode("offline");
-      setStatusLabel("Offline");
-      return;
-    }
-    if (trackingPaused()) {
-      setStatusMode("paused");
-      setStatusLabel("Paused");
-      return;
-    }
-    if (sseOpen) {
-      setStatusMode("live");
-      setStatusLabel("Live");
-      return;
-    }
-    setStatusMode("connected");
-    setStatusLabel("Connected");
   };
 
   const refreshNowPlaying = async () => {
@@ -138,13 +140,12 @@ export function App() {
   const refreshAll = async () => {
     try {
       await Promise.all([refreshNowPlaying(), refreshLeaderboard()]);
-      connected = true;
-      syncStatusUi();
+      needsResyncOnOpen = false;
+      setConnPhase("online");
       setNotice(DEFAULT_NOTICE);
     } catch {
-      connected = false;
-      setStatusMode("offline");
-      setStatusLabel("Offline");
+      needsResyncOnOpen = true;
+      setConnPhase("offline");
       setNotice(OFFLINE_NOTICE);
     } finally {
       setIsLoading(false);
@@ -157,7 +158,6 @@ export function App() {
     try {
       const data = await postTrackingPaused(nextPaused);
       setTrackingPaused(Boolean(data.tracking_paused));
-      syncStatusUi();
       showToast(data.tracking_paused ? "Tracking paused" : "Tracking resumed");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -190,20 +190,22 @@ export function App() {
   createEffect(
     () => [range(), sort(), source()] as const,
     ([nextRange, nextSort, nextSource]) => {
-      if (!initialFetchDone) return;
       refreshLeaderboard(nextRange, nextSort, nextSource).catch(() => {});
     },
+    { defer: true },
   );
 
   onSettled(() => {
-    initialFetchDone = true;
     void refreshAll();
 
     const closeStream = connectEventStream({
       onOpen: () => {
-        sseOpen = true;
-        connected = true;
-        syncStatusUi();
+        const shouldResync = needsResyncOnOpen;
+        setSseOpen(true);
+        setConnPhase("online");
+        if (shouldResync) {
+          void refreshAll();
+        }
       },
       onEvent: (msg) => {
         if (msg.kind === "now_playing") {
@@ -211,7 +213,6 @@ export function App() {
           setReceivedAtPerfMs(performance.now());
         } else if (msg.kind === "tracking_state") {
           setTrackingPaused(Boolean(msg.paused));
-          syncStatusUi();
         } else if (msg.kind === "session_recorded") {
           refreshLeaderboard().catch(() => {});
         } else if (msg.kind === "library_changed") {
@@ -222,9 +223,9 @@ export function App() {
         }
       },
       onError: () => {
-        sseOpen = false;
-        setStatusMode("offline");
-        setStatusLabel("Reconnecting");
+        needsResyncOnOpen = true;
+        setSseOpen(false);
+        setConnPhase("reconnecting");
       },
     });
 
@@ -242,8 +243,8 @@ export function App() {
   return (
     <div class="mx-auto max-w-[1040px] px-5 pt-7 pb-11">
       <Header
-        statusMode={statusMode()}
-        statusLabel={statusLabel()}
+        statusMode={statusInfo().mode}
+        statusLabel={statusInfo().label}
         trackingPaused={trackingPaused()}
         pauseBusy={pauseBusy()}
         onTogglePause={() => {

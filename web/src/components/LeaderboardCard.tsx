@@ -29,7 +29,7 @@ function RowThumb(props: {
   label: string;
   circular: boolean;
 }) {
-  const [failed, setFailed] = createSignal(false);
+  const [failedHash, setFailedHash] = createSignal<string | null>(null);
 
   return (
     <div
@@ -39,7 +39,9 @@ function RowThumb(props: {
       )}
     >
       <Show
-        when={isValidArtHash(props.artHash) && !failed()}
+        when={
+          isValidArtHash(props.artHash) && failedHash() !== props.artHash
+        }
         fallback={<span>{initials(props.label)}</span>}
       >
         <img
@@ -47,7 +49,7 @@ function RowThumb(props: {
           alt=""
           loading="lazy"
           class="block size-full object-cover"
-          onError={() => setFailed(true)}
+          onError={() => setFailedHash(props.artHash)}
         />
       </Show>
     </div>
@@ -112,14 +114,16 @@ export function LeaderboardCard(props: LeaderboardCardProps) {
           }
         >
           <ol class="m-0 flex list-none flex-col gap-1.5 p-0">
-            <For each={props.rows}>
+            <For each={props.rows} keyed={(row) => row.track_id ?? row.label}>
               {(row, index) => {
                 const pct = () =>
-                  Math.max(4, (metricOf(row) / maxVal()) * 100);
+                  Math.max(4, (metricOf(row()) / maxVal()) * 100);
                 const label = () =>
-                  props.formatLabel ? props.formatLabel(row.label) : row.label;
+                  props.formatLabel
+                    ? props.formatLabel(row().label)
+                    : row().label;
                 const showRowActions = () =>
-                  hasActions() && row.track_id !== null;
+                  hasActions() && row().track_id !== null;
 
                 return (
                   <li
@@ -136,8 +140,8 @@ export function LeaderboardCard(props: LeaderboardCardProps) {
 
                     <Show when={props.avatar}>
                       <RowThumb
-                        artHash={row.art_hash}
-                        label={row.label}
+                        artHash={row().art_hash}
+                        label={row().label}
                         circular={props.avatar === "circle"}
                       />
                     </Show>
@@ -146,7 +150,7 @@ export function LeaderboardCard(props: LeaderboardCardProps) {
                       <div class="truncate text-[0.88rem] font-medium">
                         {label()}
                       </div>
-                      <Show when={row.secondary}>
+                      <Show when={row().secondary}>
                         {(sec) => (
                           <div class="truncate text-[0.76rem] text-muted-foreground">
                             {sec()}
@@ -171,13 +175,13 @@ export function LeaderboardCard(props: LeaderboardCardProps) {
                                 variant="outline"
                                 size="xs"
                                 class="h-6 rounded-full bg-card px-2 text-[0.7rem] font-medium text-muted-foreground hover:bg-background hover:text-foreground"
-                                aria-label={`Merge ${row.label} into another track`}
-                                title={`Merge "${row.label}" into another track`}
+                                aria-label={`Merge ${row().label} into another track`}
+                                title={`Merge "${row().label}" into another track`}
                                 onClick={() =>
                                   onMerge()({
-                                    id: row.track_id!,
-                                    title: row.label,
-                                    artist: row.secondary || "",
+                                    id: row().track_id!,
+                                    title: row().label,
+                                    artist: row().secondary || "",
                                   })
                                 }
                               >
@@ -192,9 +196,11 @@ export function LeaderboardCard(props: LeaderboardCardProps) {
                                 variant="outline"
                                 size="xs"
                                 class="h-6 rounded-full bg-card px-2 text-[0.7rem] font-medium text-muted-foreground hover:bg-background hover:text-foreground"
-                                aria-label={`Hide ${row.label} from leaderboards`}
-                                title={`Hide "${row.label}" from leaderboards`}
-                                onClick={() => onHide()(row.track_id!, row.label)}
+                                aria-label={`Hide ${row().label} from leaderboards`}
+                                title={`Hide "${row().label}" from leaderboards`}
+                                onClick={() =>
+                                  onHide()(row().track_id!, row().label)
+                                }
                               >
                                 Hide
                               </Button>
@@ -204,7 +210,7 @@ export function LeaderboardCard(props: LeaderboardCardProps) {
                       </Show>
 
                       <span class="whitespace-nowrap rounded-full bg-secondary px-2.5 py-1 text-[0.8rem] font-medium text-foreground tabular-nums">
-                        {metricLabel(row)}
+                        {metricLabel(row())}
                       </span>
                     </div>
                   </li>

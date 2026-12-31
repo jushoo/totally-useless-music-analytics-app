@@ -52,12 +52,11 @@ export function Header(props: HeaderProps) {
         </Badge>
 
         <Button
-          variant="outline"
+          variant={props.trackingPaused ? "default" : "outline"}
           size="sm"
           class={cn(
-            "h-[34px] rounded-full bg-card px-3.5 text-[0.8rem] font-medium hover:bg-secondary",
-            props.trackingPaused &&
-              "border-foreground bg-foreground text-background hover:bg-foreground/90 hover:text-background",
+            "h-[34px] rounded-full px-3.5 text-[0.8rem] font-medium",
+            !props.trackingPaused && "bg-card hover:bg-secondary",
           )}
           type="button"
           aria-pressed={props.trackingPaused ? "true" : "false"}

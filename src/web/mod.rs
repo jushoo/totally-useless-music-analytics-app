@@ -525,18 +525,29 @@ async fn index_handler() -> Response {
     serve_embedded("index.html")
 }
 
-async fn static_asset_handler(uri: Uri) -> Response {
+async fn static_asset_handler(method: Method, uri: Uri) -> Response {
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response();
+    }
     let raw = uri.path().trim_start_matches('/');
     if raw.is_empty() {
         return serve_embedded("index.html");
     }
-    if raw.starts_with("api/") || raw.starts_with("art/") || raw.contains("..") {
+    if raw.contains("..") || raw.contains('\\') || raw.contains('\0') || raw.contains('%') {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    if WebAssets::get(raw).is_some() {
-        return serve_embedded(raw);
+    let trimmed = raw.trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "api" || lower.starts_with("api/") || lower == "art" || lower.starts_with("art/") {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    let last_segment = raw.rsplit('/').next().unwrap_or(raw);
+    if let Some(asset) = WebAssets::get(raw) {
+        return serve_asset(raw, asset);
+    }
+    if lower == "assets" || lower.starts_with("assets/") {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let last_segment = trimmed.rsplit('/').next().unwrap_or(trimmed);
     if last_segment.contains('.') {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
@@ -545,22 +556,24 @@ async fn static_asset_handler(uri: Uri) -> Response {
 
 fn serve_embedded(path: &str) -> Response {
     match WebAssets::get(path) {
-        Some(asset) => {
-            let mime = content_type_for_path(path);
-            let cache_control = if path.starts_with("assets/") {
-                "private, max-age=31536000, immutable"
-            } else {
-                "no-cache"
-            };
-            let mut resp = Response::new(axum::body::Body::from(asset.data.into_owned()));
-            resp.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
-            resp
-        }
+        Some(asset) => serve_asset(path, asset),
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
+}
+
+fn serve_asset(path: &str, asset: rust_embed::EmbeddedFile) -> Response {
+    let mime = content_type_for_path(path);
+    let cache_control = if path.starts_with("assets/") {
+        "private, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let mut resp = Response::new(axum::body::Body::from(asset.data.into_owned()));
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    resp
 }
 
 async fn art_handler(
@@ -1589,6 +1602,7 @@ mod tests {
         assert!(headers.to_ascii_lowercase().contains("text/html"));
         let html = String::from_utf8_lossy(&body);
         assert!(html.contains("TUMAA"));
+        assert!(html.contains("<meta property=\"csp-nonce\""));
 
         let script_path = html
             .split("src=\"")
@@ -1602,18 +1616,37 @@ mod tests {
         assert_eq!(status, 200);
         let lower = headers.to_ascii_lowercase();
         assert!(lower.contains("text/javascript"));
-        assert!(lower.contains("immutable"));
+        assert!(lower.contains("private, max-age=31536000, immutable"));
 
         let (status, headers, body) = raw_get(addr, "/rules").await;
         assert_eq!(status, 200);
         assert!(headers.to_ascii_lowercase().contains("text/html"));
         assert!(String::from_utf8_lossy(&body).contains("TUMAA"));
 
-        let (status, _, _) = raw_get(addr, "/assets/missing.js").await;
-        assert_eq!(status, 404);
+        for missing in [
+            "/api",
+            "/art",
+            "/API/health",
+            "/%61pi/health",
+            "/assets/missing.js",
+            "/assets/missing.js/",
+            "/assets/nodot",
+            "/api/missing",
+        ] {
+            let (status, _, _) = raw_get(addr, missing).await;
+            assert_eq!(status, 404, "expected 404 for {missing}");
+        }
 
-        let (status, _, _) = raw_get(addr, "/api/missing").await;
-        assert_eq!(status, 404);
+        let (status, _, _) = raw_request(
+            addr,
+            "POST",
+            "/rules",
+            &[("X-Tumaa-Request", "1")],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, 405);
 
         let _ = shutdown.send(());
         let _ = std::fs::remove_dir_all(&dir);

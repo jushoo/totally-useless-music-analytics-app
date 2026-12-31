@@ -27,6 +27,7 @@ export function MergeModal(props: MergeModalProps) {
   const [busyId, setBusyId] = createSignal<number | null>(null);
 
   let reqId = 0;
+  let lastSourceId: number | null = null;
 
   const loadCandidates = async (
     sourceId: number,
@@ -40,9 +41,11 @@ export function MergeModal(props: MergeModalProps) {
       setCandidates(
         (Array.isArray(tracks) ? tracks : []).filter((t) => t.id !== sourceId),
       );
-    } catch {
+    } catch (err) {
       if (id === reqId) {
         setCandidates([]);
+        const msg = err instanceof Error ? err.message : String(err);
+        props.onNotify(`Failed to search tracks: ${msg}`);
       }
     } finally {
       if (id === reqId) {
@@ -52,25 +55,26 @@ export function MergeModal(props: MergeModalProps) {
   };
 
   createEffect(
-    () => props.source?.id ?? null,
-    (sourceId) => {
+    () => [props.source?.id ?? null, query()] as const,
+    ([sourceId, q]) => {
       if (sourceId === null) {
+        lastSourceId = null;
         reqId++;
         setQuery("");
         setCandidates([]);
         setBusyId(null);
+        setLoading(false);
         return;
       }
-      setQuery("");
-      setBusyId(null);
-      void loadCandidates(sourceId, "");
-    },
-  );
 
-  createEffect(
-    () => [props.source?.id ?? null, query()] as const,
-    ([sourceId, q]) => {
-      if (sourceId === null) return;
+      if (sourceId !== lastSourceId) {
+        lastSourceId = sourceId;
+        setQuery("");
+        setBusyId(null);
+        void loadCandidates(sourceId, "");
+        return;
+      }
+
       const timer = window.setTimeout(() => {
         void loadCandidates(sourceId, q);
       }, 150);
@@ -141,15 +145,15 @@ export function MergeModal(props: MergeModalProps) {
               </li>
             }
           >
-            <For each={candidates()}>
+            <For each={candidates()} keyed={(t) => t.id}>
               {(target) => (
                 <li class="flex items-center justify-between gap-3 rounded-2xl border border-border bg-secondary/50 px-3 py-2.5">
                   <div class="min-w-0 flex-1">
                     <div class="truncate text-[0.86rem] font-medium">
-                      {target.title}
+                      {target().title}
                     </div>
                     <div class="truncate text-[0.75rem] text-muted-foreground">
-                      {target.artist || "Unknown artist"}
+                      {target().artist || "Unknown artist"}
                     </div>
                   </div>
                   <Button
@@ -159,7 +163,7 @@ export function MergeModal(props: MergeModalProps) {
                     class="h-8 shrink-0 rounded-full bg-card px-3 text-[0.78rem] font-medium hover:bg-secondary"
                     disabled={busyId() !== null}
                     onClick={() => {
-                      void handlePick(target);
+                      void handlePick(target());
                     }}
                   >
                     Merge here

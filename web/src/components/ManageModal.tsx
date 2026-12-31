@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 
 import { Button } from "~/components/ui/button";
 import {
@@ -28,6 +28,7 @@ import type {
   SourceRule,
   SourceRuleMode,
 } from "~/lib/types";
+import { cn } from "~/lib/utils";
 
 export interface ManageModalProps {
   open: boolean;
@@ -40,8 +41,16 @@ export interface ManageModalProps {
   onNotify: (message: string) => void;
 }
 
-const segTriggerClass =
+const tabTriggerClass =
   "h-auto rounded-full border-none px-3 py-1.5 text-[0.78rem] font-medium text-muted-foreground shadow-none hover:text-foreground data-[selected]:bg-foreground data-[selected]:text-background data-[selected]:shadow-none dark:data-[selected]:bg-foreground dark:data-[selected]:text-background after:hidden";
+
+const modeBtnClass = (active: boolean) =>
+  cn(
+    "cursor-pointer rounded-full border-none px-3 py-1.5 text-[0.78rem] font-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring/50",
+    active
+      ? "bg-foreground text-background"
+      : "bg-transparent text-muted-foreground hover:text-foreground",
+  );
 
 const MODE_OPTIONS: { value: SourceRuleMode; label: string }[] = [
   { value: "track", label: "Track" },
@@ -55,33 +64,28 @@ function RuleCard(props: {
   onSaved: () => Promise<void>;
   onNotify: (message: string) => void;
 }) {
-  const [mode, setMode] = createSignal<SourceRuleMode>(
-    props.existingRule?.mode ?? "track",
-  );
-  const [minText, setMinText] = createSignal(
-    props.existingRule?.min_duration_secs != null
-      ? String(props.existingRule.min_duration_secs)
-      : "",
-  );
-  const [maxText, setMaxText] = createSignal(
-    props.existingRule?.max_duration_secs != null
-      ? String(props.existingRule.max_duration_secs)
-      : "",
-  );
+  const [mode, setMode] = createSignal<SourceRuleMode>("track");
+  const [minText, setMinText] = createSignal("");
+  const [maxText, setMaxText] = createSignal("");
   const [busy, setBusy] = createSignal(false);
 
-  createEffect(
-    () => props.existingRule,
-    (rule) => {
-      setMode(rule?.mode ?? "track");
-      setMinText(
-        rule?.min_duration_secs != null ? String(rule.min_duration_secs) : "",
-      );
-      setMaxText(
-        rule?.max_duration_secs != null ? String(rule.max_duration_secs) : "",
-      );
-    },
-  );
+  const ruleKey = createMemo(() => {
+    const r = props.existingRule;
+    return r
+      ? `${r.mode}|${r.min_duration_secs ?? ""}|${r.max_duration_secs ?? ""}`
+      : "default";
+  });
+
+  createEffect(ruleKey, () => {
+    const rule = props.existingRule;
+    setMode(rule?.mode ?? "track");
+    setMinText(
+      rule?.min_duration_secs != null ? String(rule.min_duration_secs) : "",
+    );
+    setMaxText(
+      rule?.max_duration_secs != null ? String(rule.max_duration_secs) : "",
+    );
+  });
 
   const handleSave = async () => {
     const payload: SourceRule = {
@@ -157,23 +161,24 @@ function RuleCard(props: {
           </span>
         </div>
 
-        <Tabs
-          value={mode()}
-          onValueChange={(val) => {
-            if (val) setMode(val as SourceRuleMode);
-          }}
-          class="gap-0"
+        <div
+          role="group"
+          aria-label={`Tracking mode for ${prettySource(props.sourceApp)}`}
+          class="inline-flex items-center gap-0.5 rounded-full border border-border bg-secondary p-[3px]"
         >
-          <TabsList class="h-auto gap-0.5 rounded-full border border-border bg-secondary p-[3px]">
-            <For each={MODE_OPTIONS}>
-              {(opt) => (
-                <TabsTrigger value={opt.value} class={segTriggerClass}>
-                  {opt.label}
-                </TabsTrigger>
-              )}
-            </For>
-          </TabsList>
-        </Tabs>
+          <For each={MODE_OPTIONS}>
+            {(opt) => (
+              <button
+                type="button"
+                aria-pressed={mode() === opt.value ? "true" : "false"}
+                class={modeBtnClass(mode() === opt.value)}
+                onClick={() => setMode(opt.value)}
+              >
+                {opt.label}
+              </button>
+            )}
+          </For>
+        </div>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-2.5">
@@ -241,45 +246,58 @@ export function ManageModal(props: ManageModalProps) {
   const [rulesByApp, setRulesByApp] = createSignal<Map<string, SourceRule>>(
     new Map(),
   );
-  const [ruleApps, setRuleApps] = createSignal<string[]>([]);
   const [newRuleApp, setNewRuleApp] = createSignal("");
   const [addingRule, setAddingRule] = createSignal(false);
 
   const [ignoredTracks, setIgnoredTracks] = createSignal<CanonicalTrack[]>([]);
   const [mergedTracks, setMergedTracks] = createSignal<MergedTrackRow[]>([]);
-  const [hygieneBusyKey, setHygieneBusyKey] = createSignal<string | null>(null);
+  const [hygieneBusy, setHygieneBusy] = createSignal(false);
 
   const [eventsCount, setEventsCount] = createSignal(0);
   const [tracksCount, setTracksCount] = createSignal(0);
 
   let rulesListEl: HTMLDivElement | undefined;
-  let lastLibraryVersion = props.libraryVersion;
+  let lastLibraryVersion: number | undefined;
+  let rulesReqId = 0;
+  let hygieneReqId = 0;
+  let exportReqId = 0;
+
+  const ruleApps = createMemo(() => {
+    const allApps = new Set([
+      ...props.availableSources,
+      ...rulesByApp().keys(),
+    ]);
+    return Array.from(allApps).sort((a, b) =>
+      a.toLowerCase().localeCompare(b.toLowerCase()),
+    );
+  });
 
   const loadRules = async () => {
+    const reqId = ++rulesReqId;
     const rules = await listSourceRules();
+    if (reqId !== rulesReqId) return;
     const map = new Map<string, SourceRule>();
     for (const r of Array.isArray(rules) ? rules : []) {
       map.set(r.source_app, r);
     }
-    const allApps = new Set([...props.availableSources, ...map.keys()]);
-    const sorted = Array.from(allApps).sort((a, b) =>
-      a.toLowerCase().localeCompare(b.toLowerCase()),
-    );
     setRulesByApp(map);
-    setRuleApps(sorted);
   };
 
   const loadHygiene = async () => {
+    const reqId = ++hygieneReqId;
     const [ignored, merged] = await Promise.all([
       listIgnoredTracks(),
       listMergedTracks(),
     ]);
+    if (reqId !== hygieneReqId) return;
     setIgnoredTracks(Array.isArray(ignored) ? ignored : []);
     setMergedTracks(Array.isArray(merged) ? merged : []);
   };
 
   const loadExportStats = async () => {
+    const reqId = ++exportReqId;
     const data = await fetchHealth();
+    if (reqId !== exportReqId) return;
     setEventsCount(data.events_logged || 0);
     setTracksCount(data.tracks_count || 0);
   };
@@ -315,7 +333,8 @@ export function ManageModal(props: ManageModalProps) {
   createEffect(
     () => [props.open, props.tab, props.libraryVersion] as const,
     ([open, _tab, libVer]) => {
-      const fromSse = libVer !== lastLibraryVersion;
+      const fromSse =
+        lastLibraryVersion !== undefined && libVer !== lastLibraryVersion;
       lastLibraryVersion = libVer;
       if (open) {
         refreshActiveTab(fromSse);
@@ -347,7 +366,7 @@ export function ManageModal(props: ManageModalProps) {
   };
 
   const handleRestore = async (track: CanonicalTrack) => {
-    setHygieneBusyKey(`ignore-${track.id}`);
+    setHygieneBusy(true);
     try {
       await setTrackIgnored(track.id, false);
       props.onNotify(`Restored "${track.title}"`);
@@ -356,12 +375,12 @@ export function ManageModal(props: ManageModalProps) {
       const msg = err instanceof Error ? err.message : String(err);
       props.onNotify(`Restore failed: ${msg}`);
     } finally {
-      setHygieneBusyKey(null);
+      setHygieneBusy(false);
     }
   };
 
   const handleUnmerge = async (pair: MergedTrackRow) => {
-    setHygieneBusyKey(`merge-${pair.source_id}`);
+    setHygieneBusy(true);
     try {
       await unmergeTrack(pair.source_id);
       props.onNotify(`Unmerged "${pair.source_title}"`);
@@ -370,7 +389,7 @@ export function ManageModal(props: ManageModalProps) {
       const msg = err instanceof Error ? err.message : String(err);
       props.onNotify(`Unmerge failed: ${msg}`);
     } finally {
-      setHygieneBusyKey(null);
+      setHygieneBusy(false);
     }
   };
 
@@ -399,13 +418,13 @@ export function ManageModal(props: ManageModalProps) {
             aria-label="Manage sections"
             class="h-auto w-fit gap-0.5 rounded-full border border-border bg-secondary p-[3px]"
           >
-            <TabsTrigger value="sources" class={segTriggerClass}>
+            <TabsTrigger value="sources" class={tabTriggerClass}>
               Sources
             </TabsTrigger>
-            <TabsTrigger value="hygiene" class={segTriggerClass}>
+            <TabsTrigger value="hygiene" class={tabTriggerClass}>
               Hidden &amp; Merged
             </TabsTrigger>
-            <TabsTrigger value="export" class={segTriggerClass}>
+            <TabsTrigger value="export" class={tabTriggerClass}>
               Data &amp; Export
             </TabsTrigger>
           </TabsList>
@@ -430,11 +449,11 @@ export function ManageModal(props: ManageModalProps) {
                   </div>
                 }
               >
-                <For each={ruleApps()}>
+                <For each={ruleApps()} keyed={(app) => app}>
                   {(app) => (
                     <RuleCard
-                      sourceApp={app}
-                      existingRule={rulesByApp().get(app) ?? null}
+                      sourceApp={app()}
+                      existingRule={rulesByApp().get(app()) ?? null}
                       onSaved={loadRules}
                       onNotify={props.onNotify}
                     />
@@ -486,15 +505,15 @@ export function ManageModal(props: ManageModalProps) {
                     </li>
                   }
                 >
-                  <For each={ignoredTracks()}>
+                  <For each={ignoredTracks()} keyed={(t) => t.id}>
                     {(track) => (
                       <li class="flex items-center justify-between gap-3 rounded-2xl border border-border bg-secondary/40 px-3 py-2.5">
                         <div class="min-w-0 flex-1">
                           <div class="truncate text-[0.86rem] font-medium">
-                            {track.title}
+                            {track().title}
                           </div>
                           <div class="truncate text-[0.75rem] text-muted-foreground">
-                            {track.artist || "Unknown artist"}
+                            {track().artist || "Unknown artist"}
                           </div>
                         </div>
                         <Button
@@ -502,9 +521,9 @@ export function ManageModal(props: ManageModalProps) {
                           variant="outline"
                           size="sm"
                           class="h-8 shrink-0 rounded-full bg-card px-3 text-[0.78rem] font-medium hover:bg-secondary"
-                          disabled={hygieneBusyKey() !== null}
+                          disabled={hygieneBusy()}
                           onClick={() => {
-                            void handleRestore(track);
+                            void handleRestore(track());
                           }}
                         >
                           Restore
@@ -529,15 +548,15 @@ export function ManageModal(props: ManageModalProps) {
                     </li>
                   }
                 >
-                  <For each={mergedTracks()}>
+                  <For each={mergedTracks()} keyed={(p) => p.source_id}>
                     {(pair) => (
                       <li class="flex items-center justify-between gap-3 rounded-2xl border border-border bg-secondary/40 px-3 py-2.5">
                         <div class="min-w-0 flex-1">
                           <div class="truncate text-[0.86rem] font-medium">
-                            {`${pair.source_title} -> ${pair.target_title}`}
+                            {`${pair().source_title} -> ${pair().target_title}`}
                           </div>
                           <div class="truncate text-[0.75rem] text-muted-foreground">
-                            {`${pair.source_artist || "Unknown"} into ${pair.target_artist || "Unknown"}`}
+                            {`${pair().source_artist || "Unknown"} into ${pair().target_artist || "Unknown"}`}
                           </div>
                         </div>
                         <Button
@@ -545,9 +564,9 @@ export function ManageModal(props: ManageModalProps) {
                           variant="outline"
                           size="sm"
                           class="h-8 shrink-0 rounded-full bg-card px-3 text-[0.78rem] font-medium hover:bg-secondary"
-                          disabled={hygieneBusyKey() !== null}
+                          disabled={hygieneBusy()}
                           onClick={() => {
-                            void handleUnmerge(pair);
+                            void handleUnmerge(pair());
                           }}
                         >
                           Unmerge

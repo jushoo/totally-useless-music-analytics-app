@@ -35,6 +35,7 @@ export function NowPlayingCard(props: NowPlayingCardProps) {
   const hasTrack = () => Boolean(props.nowPlaying?.title);
 
   const artSrc = createMemo(() => {
+    if (!hasTrack()) return null;
     const hash = props.nowPlaying?.art_hash;
     if (!isValidArtHash(hash) || hash === failedArtHash()) return null;
     return `/art/${hash}`;

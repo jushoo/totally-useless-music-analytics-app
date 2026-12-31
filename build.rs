@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 const WATCHED_FILES: &[&str] = &[
     "index.html",
@@ -11,6 +12,8 @@ const WATCHED_FILES: &[&str] = &[
     "vite.config.ts",
     "components.json",
 ];
+
+const LOCK_STAMP_FILE: &str = ".tumaa-lock-stamp";
 
 fn main() {
     let manifest_dir = PathBuf::from(
@@ -43,8 +46,16 @@ fn main() {
         );
     }
 
-    if !web_dir.join("node_modules").exists() {
+    let node_modules = web_dir.join("node_modules");
+    let stamp_path = node_modules.join(LOCK_STAMP_FILE);
+    if needs_bun_install(&web_dir, &node_modules, &stamp_path) {
         run_bun(&web_dir, &["install", "--frozen-lockfile"]);
+        if let Err(err) = fs::write(&stamp_path, b"ok") {
+            panic!(
+                "Failed to write lockfile stamp {}: {err}",
+                stamp_path.display()
+            );
+        }
     }
 
     run_bun(&web_dir, &["run", "build"]);
@@ -57,6 +68,28 @@ fn main() {
     }
 }
 
+fn needs_bun_install(web_dir: &Path, node_modules: &Path, stamp_path: &Path) -> bool {
+    if !node_modules.is_dir() {
+        return true;
+    }
+    let Some(stamp_mtime) = modified_time(stamp_path) else {
+        return true;
+    };
+    for file in ["package.json", "bun.lock"] {
+        let path = web_dir.join(file);
+        if let Some(mtime) = modified_time(&path) {
+            if mtime > stamp_mtime {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn modified_time(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
 fn watch_dir_recursive(dir: &Path) {
     println!("cargo:rerun-if-changed={}", dir.display());
 
@@ -64,11 +97,20 @@ fn watch_dir_recursive(dir: &Path) {
         return;
     };
 
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    paths.sort();
+    let mut items: Vec<(PathBuf, fs::FileType)> = entries
+        .filter_map(|e| {
+            let entry = e.ok()?;
+            let ft = entry.file_type().ok()?;
+            Some((entry.path(), ft))
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for path in paths {
-        if path.is_dir() {
+    for (path, ft) in items {
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             watch_dir_recursive(&path);
         } else {
             println!("cargo:rerun-if-changed={}", path.display());
@@ -78,10 +120,10 @@ fn watch_dir_recursive(dir: &Path) {
 
 fn run_bun(web_dir: &Path, args: &[&str]) {
     let cmd_desc = format!("bun {}", args.join(" "));
-    let status = Command::new("bun")
+    let output = Command::new("bun")
         .args(args)
         .current_dir(web_dir)
-        .status()
+        .output()
         .unwrap_or_else(|err| {
             panic!(
                 "Failed to run `{cmd_desc}` in {}: {err}. Install Bun (https://bun.sh) or set TUMAA_SKIP_WEB_BUILD=1 with a prebuilt web/dist/.",
@@ -89,9 +131,12 @@ fn run_bun(web_dir: &Path, args: &[&str]) {
             )
         });
 
-    if !status.success() {
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         panic!(
-            "`{cmd_desc}` failed with exit status {status} in {}. Fix the error above or set TUMAA_SKIP_WEB_BUILD=1 with a prebuilt web/dist/.",
+            "`{cmd_desc}` failed with exit status {} in {}.\nstdout:\n{stdout}\nstderr:\n{stderr}\nFix the error above or set TUMAA_SKIP_WEB_BUILD=1 with a prebuilt web/dist/.",
+            output.status,
             web_dir.display()
         );
     }
