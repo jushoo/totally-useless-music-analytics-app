@@ -1,5 +1,8 @@
+use serde::{Deserialize, Serialize};
+
 /// Current playback state reported by the operating system media session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlaybackStatus {
     Playing,
     Paused,
@@ -21,7 +24,7 @@ pub struct RawMediaSnapshot {
 }
 
 /// Deduplicated canonical track record stored in SQLite.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalTrack {
     pub id: i64,
     pub canonical_key: String,
@@ -34,7 +37,8 @@ pub struct CanonicalTrack {
 }
 
 /// Classification of a finished playback session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlayOutcome {
     Played,
     Skipped,
@@ -61,7 +65,7 @@ impl PlayOutcome {
 }
 
 /// Append-only listening event preserving original raw metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayEvent {
     pub id: i64,
     pub track_id: i64,
@@ -77,7 +81,8 @@ pub struct PlayEvent {
 }
 
 /// Tracking mode for a source application in `source_rules`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SourceRuleMode {
     Track,
     Filter,
@@ -104,7 +109,7 @@ impl SourceRuleMode {
 }
 
 /// Per-application filtering rule stored in SQLite.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceRule {
     pub source_app: String,
     pub mode: SourceRuleMode,

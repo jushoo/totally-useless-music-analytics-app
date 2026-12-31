@@ -7,6 +7,8 @@ pub struct AppConfig {
     pub host: String,
     /// TCP port for the localhost dashboard and JSON API.
     pub port: u16,
+    /// True when the port was explicitly chosen via `TUMAA_PORT` or `--port`.
+    pub port_explicit: bool,
     /// Directory where the SQLite database and cached album art live.
     pub data_dir: PathBuf,
     /// Minimum active listening duration (seconds) to count a play regardless of track length.
@@ -23,9 +25,11 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let (port, port_explicit) = resolve_port(std::env::var_os("TUMAA_PORT"));
         Self {
             host: "127.0.0.1".to_string(),
-            port: 47321,
+            port,
+            port_explicit,
             data_dir: default_data_dir(),
             min_play_secs: 30,
             min_play_ratio: 0.5,
@@ -51,6 +55,16 @@ impl AppConfig {
     pub fn dashboard_url(&self) -> String {
         format!("http://{}:{}", self.host, self.port)
     }
+}
+
+fn resolve_port(override_port: Option<std::ffi::OsString>) -> (u16, bool) {
+    if let Some(raw) = override_port
+        && let Ok(parsed) = raw.to_string_lossy().trim().parse::<u16>()
+        && parsed > 0
+    {
+        return (parsed, true);
+    }
+    (8742, false)
 }
 
 fn default_data_dir() -> PathBuf {
@@ -86,8 +100,9 @@ mod tests {
     fn default_config_binds_loopback_and_derives_paths() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.host, "127.0.0.1");
-        assert_eq!(cfg.port, 47321);
-        assert_eq!(cfg.dashboard_url(), "http://127.0.0.1:47321");
+        assert_eq!(cfg.port, 8742);
+        assert!(!cfg.port_explicit);
+        assert_eq!(cfg.dashboard_url(), "http://127.0.0.1:8742");
         assert_eq!(cfg.db_path(), cfg.data_dir.join("tumaa.db"));
         assert_eq!(cfg.art_dir(), cfg.data_dir.join("art"));
         assert_eq!(cfg.min_play_secs, 30);
@@ -95,6 +110,15 @@ mod tests {
         assert_eq!(cfg.skip_threshold_secs, 15);
         assert_eq!(cfg.min_event_ms, 1_000);
         assert_eq!(cfg.browser_max_duration_secs, Some(900));
+    }
+
+    #[test]
+    fn resolves_port_override_or_default() {
+        assert_eq!(resolve_port(None), (8742, false));
+        assert_eq!(resolve_port(Some(OsString::from(""))), (8742, false));
+        assert_eq!(resolve_port(Some(OsString::from("0"))), (8742, false));
+        assert_eq!(resolve_port(Some(OsString::from("abc"))), (8742, false));
+        assert_eq!(resolve_port(Some(OsString::from("9001"))), (9001, true));
     }
 
     #[test]

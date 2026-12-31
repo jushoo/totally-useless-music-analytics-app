@@ -1,6 +1,6 @@
 # TUMAA
 
-**Totally Useless Music Analytics App** — a local-first Windows background tracker (and eventually a system tray daemon + `localhost` web dashboard) that quietly keeps tabs on whatever you're listening to across Spotify, YouTube, browsers, and desktop media players.
+**Totally Useless Music Analytics App** — a local-first Windows background tracker and `localhost` web dashboard (system tray daemon up next!) that quietly keeps tabs on whatever you're listening to across Spotify, YouTube, browsers, and desktop media players.
 
 Look, before you get your hopes up or start reading the source code with actual engineering standards, let's get something out of the way right now.
 
@@ -22,9 +22,9 @@ TUMAA stays on your machine, talks straight to Windows' built-in media controls,
 
 ---
 
-## What Actually Works Right Now (Phase 1 — The Silent Logger)
+## What Actually Works Right Now (Phases 1 & 2 — Silent Logger + Localhost Dashboard)
 
-Current status on `main`: **the core background logger works.** The flashy browser dashboard and system tray icon are up next, so right now it runs from your terminal like a proper unwashed gremlin.
+Current status on this branch: **the background logger AND the live monochrome browser dashboard both work.** The native Windows system tray icon is up next, so for now you launch it from a terminal like a civilized-ish gremlin and immediately pretend it's a sleek native app in your browser.
 
 ### Playback Capture & Session Tracking
 - **Zero-API-Key Windows SMTC Capture:** Hooks into Windows System Media Transport Controls (`GlobalSystemMediaTransportControlsSessionManager`) to watch Spotify, YouTube, YouTube Music, Chrome, Edge, Firefox, VLC, foobar2000, and pretty much anything else Windows sees playing audio.
@@ -49,7 +49,15 @@ Current status on `main`: **the core background logger works.** The flashy brows
   - **Never overwrites raw history:** Original `raw_title`, `raw_artist`, and `raw_album` are preserved verbatim in `play_events`.
 - **Bundled SQLite in WAL Mode:** Stored locally at `%APPDATA%\tumaa\tumaa.db` (zero external DLL setup; overrideable with `TUMAA_DATA_DIR`). Kept outside synced OneDrive folders on purpose because OneDrive touching a live SQLite WAL file is a horror movie.
 - **Offline Album Art Cache:** Pulls thumbnails from SMTC, hashes them with **BLAKE3**, and stores each unique cover once in `%APPDATA%\tumaa\art\`.
-- **CLI Commands Ready Today:** `watch`, `status`, `recent [N]`, and `help`.
+- **CLI Commands Ready Today:** `watch`, `serve`, `status`, `recent [N]`, and `help` (plus `-p` / `--port <PORT>` and `TUMAA_PORT`).
+
+### Localhost HTTP API & Monochrome Dashboard (Phase 2)
+- **Embedded Axum Server (`127.0.0.1:8742`):** Static assets are baked straight into the single `.exe` via `rust-embed`—reuse the browser you already have open instead of shipping another 600 MB Chromium instance. Automatically falls back to the next free loopback port if `8742` is busy or Windows gets moody, and supports `--port <PORT>` / `TUMAA_PORT`.
+- **Live Now Playing + SSE Stream (`/api/events/stream`):** Instant track, pause, and play updates pushed straight to your browser (capped at 32 concurrent clients with automatic lag `resync`), paired with a smooth progress bar that doesn't snap backwards every two seconds.
+- **On-Demand Leaderboards (`/api/leaderboard` & `/api/recent`):** Top Tracks, Top Artists, Top Sources, Skip Hall of Shame, and Recent Activity—generated straight from SQLite whenever you open the page. Slice by `Today`, `7D`, `30D`, `All`, or custom timestamps; filter by source app; toggle between **Plays** and **Listening Time**; automatically skips ignored tracks and coalesces flat 1-hop merged duplicates.
+- **Local Album Art Endpoint (`/art/:hash`):** Serves cached covers straight from disk with strict 64-character lowercase hex BLAKE3 validation and immutable caching headers.
+- **Round Minimalist Black-and-White UI:** Ollama-inspired monochrome design (light default + persisted dark-mode toggle), rounded cards and pill controls, dynamic source filter pills, zero external fonts/CDNs/trackers, and strict `textContent`/`createElement` rendering so a cursed YouTube video title can't inject HTML into your own dashboard.
+- **Actually Hardened Loopback Security:** Rejects non-loopback `Host`, bad `Origin`, and cross-site `Sec-Fetch-Site` requests (anti-DNS-rebinding), attaches `CSP`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `CORP`, and stops leaking raw database errors on HTTP `500`. Yes, the author's vibe-coded music counter has stricter security headers than half the startups on Product Hunt. Don't make it weird.
 
 ---
 
@@ -58,17 +66,17 @@ Current status on `main`: **the core background logger works.** The flashy brows
 The author swears he's going to prompt his way through the rest of these. Probably after lunch. Or next Tuesday.
 
 ### Phase 2 — Localhost HTTP API & Real-Time Browser Dashboard
-- [ ] **Embedded Axum Server (`127.0.0.1:47321`):** Static assets baked right into the single `.exe` via `rust-embed`—reuse the browser you already have open instead of shipping another Chromium instance.
-- [ ] **Live Now Playing + SSE Stream (`/api/events/stream`):** Instant track/pause/play updates pushed to the dashboard with zero aggressive polling.
-- [ ] **On-Demand Leaderboards (`/api/leaderboard`):** Top Tracks, Top Artists, Top Sources, Skip Hall of Shame, and Recent Activity—generated instantly whenever you open the page.
-- [ ] **Flexible Slicing & Sorting:** Filter by `Today`, `7D`, `30D`, `All`, or custom date ranges; filter by source app; toggle rankings between **Plays** and **Listening Time**.
-- [ ] **Local Album Art Endpoint (`/art/:hash`):** Serves cached covers straight from disk with strict 64-character hex hash validation (no path traversal nonsense).
-- [ ] **Minimalist Offline UI:** Clean monochrome interface with a light/dark theme toggle and zero external fonts, CDNs, or trackers.
+- [x] **Embedded Axum Server (`127.0.0.1:8742`):** Static assets baked right into the single `.exe` via `rust-embed`—reuse the browser you already have open instead of shipping another Chromium instance.
+- [x] **Live Now Playing + SSE Stream (`/api/events/stream`):** Instant track/pause/play updates pushed to the dashboard with zero aggressive polling.
+- [x] **On-Demand Leaderboards (`/api/leaderboard` & `/api/recent`):** Top Tracks, Top Artists, Top Sources, Skip Hall of Shame, and Recent Activity—generated instantly whenever you open the page.
+- [x] **Flexible Slicing & Sorting:** Filter by `Today`, `7D`, `30D`, `All`, or custom date ranges; filter by source app; toggle rankings between **Plays** and **Listening Time**.
+- [x] **Local Album Art Endpoint (`/art/:hash`):** Serves cached covers straight from disk with strict 64-character hex hash validation (no path traversal nonsense).
+- [x] **Minimalist Offline UI & Security Hardening:** Round minimalist black-and-white interface with a light/dark theme toggle, zero external fonts/CDNs/trackers, anti-DNS-rebinding middleware, and strict security headers.
 
 ### Phase 3 — System Tray Daemon & Library Hygiene
 - [ ] **Native Windows System Tray Icon:** `Open Dashboard`, `Pause / Resume Tracking`, and `Quit` (flushes the active session cleanly before exiting).
 - [ ] **No Console Window in Release Builds:** Runs silently in the background without an ugly black terminal window haunting your taskbar.
-- [ ] **Single-Instance Guard:** Prevents launching two copies of the daemon to fight to the death over port `47321`.
+- [ ] **Single-Instance Guard:** Prevents launching two copies of the daemon to fight to the death over port `8742`.
 - [ ] **Optional "Launch at Windows Login" Toggle:** Set it once and forget it exists until you feel like judging your own taste.
 - [ ] **"Mark as Not Music / Ignore" Button:** Retroactively hides podcasts, memes, and accidental noise from leaderboards without deleting raw history.
 - [ ] **Manual Track Merge:** Reversibly combine duplicate tracks with weird cross-app metadata (`merged_into_track_id` coalescing).
@@ -92,9 +100,9 @@ The author swears he's going to prompt his way through the rest of these. Probab
 
 ```text
 src/
-  main.rs          CLI entrypoint (watch, status, recent, help)
+  main.rs          CLI entrypoint (watch, serve, status, recent, help, --port)
   lib.rs           Library exports
-  config.rs        Loopback bind, data paths (%APPDATA%\tumaa), play/skip thresholds
+  config.rs        Loopback bind (127.0.0.1:8742 / TUMAA_PORT), data paths, thresholds
   model.rs         Core media snapshot, canonical track, play event, and source rule types
   normalize.rs     Cross-app title/artist cleanup and canonical key generation
   tracker.rs       Active-time session state machine, loop detector, ad & browser filters
@@ -104,12 +112,12 @@ src/
   storage/
     mod.rs         EventStore trait
     schema.sql     SQLite schema (tracks, play_events, source_rules, schema_migrations)
-    sqlite.rs      Bundled SQLite persistence in WAL mode
+    sqlite.rs      Bundled SQLite persistence, WAL mode, analytics queries, 1-hop merge_tracks
     art.rs         BLAKE3 content-addressed local album art cache
-  analytics.rs     Time ranges, ranking modes, and leaderboard query/row types
-  web/mod.rs       Localhost API route definitions and server scaffold (Phase 2)
+  analytics.rs     Time ranges, ranking modes, and leaderboard/recent row types
+  web/mod.rs       Axum HTTP API, SSE stream, embedded assets, and loopback security middleware
   tray.rs          System tray action and handle placeholders (Phase 3)
-web/               Offline localhost dashboard assets (Phase 2)
+web/               Offline round minimalist black-and-white dashboard assets
 ```
 
 ---
@@ -125,8 +133,14 @@ cargo check
 # Run the unit tests (yes, there are actual tests—don't look so shocked)
 cargo test
 
-# Start watching Windows SMTC playback and logging sessions to SQLite
+# Watch Windows SMTC playback AND serve the live dashboard at http://127.0.0.1:8742
 cargo run -- watch
+
+# Browse your existing history without starting SMTC capture
+cargo run -- serve
+
+# Pick a specific port if you're feeling picky (also configurable via TUMAA_PORT)
+cargo run -- serve --port 9001
 
 # Check config paths, logged event count, and whatever is currently playing
 cargo run -- status
@@ -148,7 +162,7 @@ Want to store the database somewhere else instead of `%APPDATA%\tumaa`? Set `TUM
 
 ## Privacy
 
-- **Localhost only:** Designed to bind strictly to `127.0.0.1` (never `0.0.0.0`).
+- **Localhost only (and paranoid about it):** Binds strictly to `127.0.0.1` (never `0.0.0.0`), rejects non-loopback `Host` / bad `Origin` / cross-site `Sec-Fetch-Site` requests (anti-DNS-rebinding), and locks down the dashboard with a strict `CSP` and `nosniff` headers.
 - **Your disk, your files:** SQLite database and cached album art live in `%APPDATA%\tumaa` (not your repo folder, and not anybody's cloud).
 - **Zero telemetry, zero accounts, zero API keys:** Nobody else needs to know how many times you listened to that one anime opening on repeat.
 

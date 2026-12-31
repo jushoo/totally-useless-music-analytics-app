@@ -2,12 +2,16 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
+use crate::analytics::{AnalyticsSummary, LeaderboardQuery, LeaderboardRow, RankBy, RecentPlayRow};
 use crate::model::{CanonicalTrack, PlayEvent, PlayOutcome, SourceRule, SourceRuleMode};
 use crate::normalize::{NormalizedTrack, normalize_track};
 use crate::storage::{EventStore, SCHEMA_SQL, StorageError};
 use crate::tracker::CompletedSession;
+
+const DEFAULT_RECENT_IN_SUMMARY: usize = 15;
 
 /// SQLite-backed implementation of [`EventStore`] using WAL mode.
 pub struct SqliteStore {
@@ -152,6 +156,339 @@ impl SqliteStore {
             .map_err(db_err)?;
         Ok(())
     }
+
+    /// Merge `source_track_id` into `target_track_id` while maintaining a flat 1-hop invariant.
+    ///
+    /// Rejects self-merges, missing track IDs, and cycles, and flattens any tracks previously
+    /// pointing to `source_track_id` directly onto the resolved root of `target_track_id`.
+    pub fn merge_tracks(
+        &mut self,
+        source_track_id: i64,
+        target_track_id: i64,
+    ) -> Result<(), StorageError> {
+        if source_track_id == target_track_id {
+            return Err(StorageError::Database(
+                "cannot merge a track into itself".to_string(),
+            ));
+        }
+
+        let tx = self.conn.transaction().map_err(db_err)?;
+
+        let source_exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM tracks WHERE id = ?1",
+                params![source_track_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if source_exists.is_none() {
+            return Err(StorageError::Database("source track not found".to_string()));
+        }
+
+        let target_root: Option<i64> = tx
+            .query_row(
+                "SELECT COALESCE(merged_into_track_id, id) FROM tracks WHERE id = ?1",
+                params![target_track_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some(root_id) = target_root else {
+            return Err(StorageError::Database("target track not found".to_string()));
+        };
+
+        if root_id == source_track_id {
+            return Err(StorageError::Database(
+                "cannot merge a track into its own merged target".to_string(),
+            ));
+        }
+
+        tx.execute(
+            "UPDATE tracks
+             SET merged_into_track_id = ?1
+             WHERE id = ?2 OR merged_into_track_id = ?2",
+            params![root_id, source_track_id],
+        )
+        .map_err(db_err)?;
+
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Compute on-demand analytics for a given time range, sort metric, and optional source filter.
+    pub fn query_analytics(
+        &self,
+        query: &LeaderboardQuery,
+        now_unix: i64,
+    ) -> Result<AnalyticsSummary, StorageError> {
+        let limit = query.limit.clamp(1, 100) as i64;
+        let bounds = query.range.bounds(now_unix);
+        let source_filter = query
+            .source_app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (where_sql, base_params) = build_filter_clause(bounds, source_filter);
+        let order_sql = match query.rank_by {
+            RankBy::Plays => "play_count DESC, total_listened_ms DESC",
+            RankBy::DurationMs => "total_listened_ms DESC, play_count DESC",
+        };
+        let having_sql = match query.rank_by {
+            RankBy::Plays => "HAVING play_count > 0",
+            RankBy::DurationMs => "HAVING total_listened_ms > 0",
+        };
+
+        let totals_sql = format!(
+            "SELECT
+                COALESCE(SUM(CASE WHEN pe.outcome = 'played' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN pe.outcome = 'skipped' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(pe.listened_ms), 0),
+                COUNT(DISTINCT CASE WHEN pe.outcome = 'played' THEN t.id END)
+             FROM play_events pe
+             JOIN tracks t_raw ON t_raw.id = pe.track_id
+             JOIN tracks t ON t.id = COALESCE(t_raw.merged_into_track_id, t_raw.id)
+             WHERE {where_sql}"
+        );
+        let (total_plays, total_skips, total_listened_ms, unique_tracks) = self
+            .conn
+            .query_row(&totals_sql, params_from_iter(base_params.clone()), |row| {
+                let p: i64 = row.get(0)?;
+                let s: i64 = row.get(1)?;
+                let ms: i64 = row.get(2)?;
+                let u: i64 = row.get(3)?;
+                Ok((
+                    p.max(0) as u64,
+                    s.max(0) as u64,
+                    ms.max(0) as u64,
+                    u.max(0) as u64,
+                ))
+            })
+            .map_err(db_err)?;
+
+        let mut available_sources = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT source_app FROM play_events ORDER BY source_app ASC")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(db_err)?;
+            for row in rows {
+                available_sources.push(row.map_err(db_err)?);
+            }
+        }
+
+        let top_tracks = {
+            let sql = format!(
+                "SELECT
+                    t.id,
+                    t.title,
+                    t.artist,
+                    SUM(CASE WHEN pe.outcome = 'played' THEN 1 ELSE 0 END) AS play_count,
+                    SUM(CASE WHEN pe.outcome = 'skipped' THEN 1 ELSE 0 END) AS skip_count,
+                    SUM(pe.listened_ms) AS total_listened_ms,
+                    t.art_hash
+                 FROM play_events pe
+                 JOIN tracks t_raw ON t_raw.id = pe.track_id
+                 JOIN tracks t ON t.id = COALESCE(t_raw.merged_into_track_id, t_raw.id)
+                 WHERE {where_sql}
+                 GROUP BY t.id
+                 {having_sql}
+                 ORDER BY {order_sql}
+                 LIMIT ?"
+            );
+            let mut p = base_params.clone();
+            p.push(Value::Integer(limit));
+            self.query_leaderboard_rows(&sql, p, true)?
+        };
+
+        let top_artists = {
+            let sql = format!(
+                "SELECT
+                    NULL,
+                    t.artist,
+                    NULL,
+                    SUM(CASE WHEN pe.outcome = 'played' THEN 1 ELSE 0 END) AS play_count,
+                    SUM(CASE WHEN pe.outcome = 'skipped' THEN 1 ELSE 0 END) AS skip_count,
+                    SUM(pe.listened_ms) AS total_listened_ms,
+                    MAX(t.art_hash)
+                 FROM play_events pe
+                 JOIN tracks t_raw ON t_raw.id = pe.track_id
+                 JOIN tracks t ON t.id = COALESCE(t_raw.merged_into_track_id, t_raw.id)
+                 WHERE {where_sql} AND TRIM(t.artist) != ''
+                 GROUP BY LOWER(TRIM(t.artist))
+                 {having_sql}
+                 ORDER BY {order_sql}
+                 LIMIT ?"
+            );
+            let mut p = base_params.clone();
+            p.push(Value::Integer(limit));
+            self.query_leaderboard_rows(&sql, p, false)?
+        };
+
+        let top_sources = {
+            let sql = format!(
+                "SELECT
+                    NULL,
+                    pe.source_app,
+                    NULL,
+                    SUM(CASE WHEN pe.outcome = 'played' THEN 1 ELSE 0 END) AS play_count,
+                    SUM(CASE WHEN pe.outcome = 'skipped' THEN 1 ELSE 0 END) AS skip_count,
+                    SUM(pe.listened_ms) AS total_listened_ms,
+                    NULL
+                 FROM play_events pe
+                 JOIN tracks t_raw ON t_raw.id = pe.track_id
+                 JOIN tracks t ON t.id = COALESCE(t_raw.merged_into_track_id, t_raw.id)
+                 WHERE {where_sql}
+                 GROUP BY pe.source_app
+                 {having_sql}
+                 ORDER BY {order_sql}
+                 LIMIT ?"
+            );
+            let mut p = base_params.clone();
+            p.push(Value::Integer(limit));
+            self.query_leaderboard_rows(&sql, p, false)?
+        };
+
+        let skip_shame = {
+            let sql = format!(
+                "SELECT
+                    t.id,
+                    t.title,
+                    t.artist,
+                    SUM(CASE WHEN pe.outcome = 'played' THEN 1 ELSE 0 END) AS play_count,
+                    SUM(CASE WHEN pe.outcome = 'skipped' THEN 1 ELSE 0 END) AS skip_count,
+                    SUM(pe.listened_ms) AS total_listened_ms,
+                    t.art_hash
+                 FROM play_events pe
+                 JOIN tracks t_raw ON t_raw.id = pe.track_id
+                 JOIN tracks t ON t.id = COALESCE(t_raw.merged_into_track_id, t_raw.id)
+                 WHERE {where_sql}
+                 GROUP BY t.id
+                 HAVING skip_count > 0
+                 ORDER BY skip_count DESC, total_listened_ms ASC
+                 LIMIT ?"
+            );
+            let mut p = base_params.clone();
+            p.push(Value::Integer(limit));
+            self.query_leaderboard_rows(&sql, p, true)?
+        };
+
+        let recent_plays =
+            self.query_recent_play_rows(&where_sql, base_params, DEFAULT_RECENT_IN_SUMMARY)?;
+
+        Ok(AnalyticsSummary {
+            total_plays,
+            total_skips,
+            total_listened_ms,
+            unique_tracks,
+            available_sources,
+            top_tracks,
+            top_artists,
+            top_sources,
+            skip_shame,
+            recent_plays,
+        })
+    }
+
+    /// Return the most recent non-ignored listening events enriched with canonical track info.
+    pub fn list_recent_play_rows(&self, limit: usize) -> Result<Vec<RecentPlayRow>, StorageError> {
+        self.query_recent_play_rows("t.is_ignored = 0", Vec::new(), limit.clamp(1, 100))
+    }
+
+    fn query_leaderboard_rows(
+        &self,
+        sql: &str,
+        params: Vec<Value>,
+        include_secondary: bool,
+    ) -> Result<Vec<LeaderboardRow>, StorageError> {
+        let mut stmt = self.conn.prepare(sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(params), |row| {
+                let track_id: Option<i64> = row.get(0)?;
+                let label: String = row.get(1)?;
+                let secondary: Option<String> = if include_secondary {
+                    row.get(2)?
+                } else {
+                    None
+                };
+                let play_count: i64 = row.get(3)?;
+                let skip_count: i64 = row.get(4)?;
+                let total_listened_ms: i64 = row.get(5)?;
+                let art_hash: Option<String> = row.get(6)?;
+                Ok(LeaderboardRow {
+                    track_id,
+                    label,
+                    secondary,
+                    play_count: play_count.max(0) as u64,
+                    skip_count: skip_count.max(0) as u64,
+                    total_listened_ms: total_listened_ms.max(0) as u64,
+                    art_hash,
+                })
+            })
+            .map_err(db_err)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
+    fn query_recent_play_rows(
+        &self,
+        where_sql: &str,
+        mut params: Vec<Value>,
+        limit: usize,
+    ) -> Result<Vec<RecentPlayRow>, StorageError> {
+        let sql = format!(
+            "SELECT
+                pe.id,
+                t.id,
+                t.title,
+                t.artist,
+                pe.source_app,
+                pe.outcome,
+                pe.listened_ms,
+                pe.ended_at,
+                t.art_hash
+             FROM play_events pe
+             JOIN tracks t_raw ON t_raw.id = pe.track_id
+             JOIN tracks t ON t.id = COALESCE(t_raw.merged_into_track_id, t_raw.id)
+             WHERE {where_sql}
+             ORDER BY pe.ended_at DESC, pe.id DESC
+             LIMIT ?"
+        );
+        params.push(Value::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(params), |row| {
+                let outcome_raw: String = row.get(5)?;
+                let listened_ms: i64 = row.get(6)?;
+                Ok(RecentPlayRow {
+                    event_id: row.get(0)?,
+                    track_id: row.get(1)?,
+                    title: row.get(2)?,
+                    artist: row.get(3)?,
+                    source_app: row.get(4)?,
+                    outcome: PlayOutcome::parse(&outcome_raw).unwrap_or(PlayOutcome::Partial),
+                    listened_ms: listened_ms.max(0) as u64,
+                    ended_at_unix: row.get(7)?,
+                    art_hash: row.get(8)?,
+                })
+            })
+            .map_err(db_err)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
 }
 
 impl EventStore for SqliteStore {
@@ -264,6 +601,30 @@ impl EventStore for SqliteStore {
     }
 }
 
+fn build_filter_clause(
+    bounds: Option<(i64, Option<i64>)>,
+    source_filter: Option<&str>,
+) -> (String, Vec<Value>) {
+    let mut clauses = vec!["t.is_ignored = 0".to_string()];
+    let mut values = Vec::new();
+
+    if let Some((start_unix, end_unix)) = bounds {
+        clauses.push("pe.ended_at >= ?".to_string());
+        values.push(Value::Integer(start_unix));
+        if let Some(end) = end_unix {
+            clauses.push("pe.ended_at <= ?".to_string());
+            values.push(Value::Integer(end));
+        }
+    }
+
+    if let Some(source) = source_filter {
+        clauses.push("pe.source_app = ?".to_string());
+        values.push(Value::Text(source.to_string()));
+    }
+
+    (clauses.join(" AND "), values)
+}
+
 fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<CanonicalTrack> {
     let is_ignored: i64 = row.get(6)?;
     Ok(CanonicalTrack {
@@ -292,6 +653,33 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analytics::TimeRange;
+
+    fn seed_session(
+        store: &mut SqliteStore,
+        source: &str,
+        title: &str,
+        artist: &str,
+        ended_at: i64,
+        listened_ms: u64,
+        outcome: PlayOutcome,
+    ) -> CanonicalTrack {
+        let (track, _) = store
+            .record_completed_session(&CompletedSession {
+                source_app: source.to_string(),
+                raw_title: title.to_string(),
+                raw_artist: artist.to_string(),
+                raw_album: None,
+                art_hash: None,
+                started_at_unix: ended_at.saturating_sub((listened_ms / 1000) as i64),
+                ended_at_unix: ended_at,
+                listened_ms,
+                track_duration_ms: Some(240_000),
+                outcome,
+            })
+            .unwrap();
+        track
+    }
 
     #[test]
     fn initializes_schema_and_records_migration() {
@@ -366,5 +754,168 @@ mod tests {
         };
         store.upsert_source_rule(&rule).unwrap();
         assert_eq!(store.get_source_rule("Chrome").unwrap(), Some(rule));
+    }
+
+    #[test]
+    fn analytics_respects_range_rank_source_ignore_and_merge() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let now = 2_000_000;
+
+        // Track A: 2 short plays (today) on Spotify -> wins by play count.
+        let a = seed_session(&mut store, "Spotify.exe", "Short Song", "Artist A", now - 100, 35_000, PlayOutcome::Played);
+        seed_session(&mut store, "Spotify.exe", "Short Song", "Artist A", now - 200, 35_000, PlayOutcome::Played);
+        // Track A duplicate merged into Track A -> counts retroactively!
+        let a_dup = seed_session(&mut store, "Chrome", "Short Song Alt", "Artist A", now - 300, 40_000, PlayOutcome::Played);
+        store
+            .conn
+            .execute(
+                "UPDATE tracks SET merged_into_track_id = ?1 WHERE id = ?2",
+                params![a.id, a_dup.id],
+            )
+            .unwrap();
+
+        // Track B: 1 long play (today) on Chrome -> wins by duration.
+        seed_session(&mut store, "Chrome", "Epic Track", "Artist B", now - 400, 600_000, PlayOutcome::Played);
+
+        // Track C: old play (10 days ago) -> excluded from Today and Last7Days.
+        seed_session(&mut store, "Spotify.exe", "Old Favorite", "Artist C", now - 10 * 86_400, 180_000, PlayOutcome::Played);
+
+        // Track D: skipped twice.
+        seed_session(&mut store, "Spotify.exe", "Skipper", "Artist D", now - 50, 5_000, PlayOutcome::Skipped);
+        seed_session(&mut store, "Spotify.exe", "Skipper", "Artist D", now - 60, 7_000, PlayOutcome::Skipped);
+
+        // Track E: ignored -> excluded from everything.
+        let ignored = seed_session(&mut store, "Chrome", "Not Music", "Podcast Host", now - 30, 900_000, PlayOutcome::Played);
+        store
+            .conn
+            .execute("UPDATE tracks SET is_ignored = 1 WHERE id = ?1", params![ignored.id])
+            .unwrap();
+
+        // Rank by Plays (Today).
+        let by_plays = store
+            .query_analytics(
+                &LeaderboardQuery {
+                    range: TimeRange::Today,
+                    rank_by: RankBy::Plays,
+                    limit: 10,
+                    source_app: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(by_plays.total_plays, 4);
+        assert_eq!(by_plays.total_skips, 2);
+        assert_eq!(by_plays.unique_tracks, 2);
+        assert_eq!(by_plays.available_sources, vec!["Chrome", "Spotify.exe"]);
+        assert_eq!(by_plays.top_tracks[0].label, "Short Song");
+        assert_eq!(by_plays.top_tracks[0].play_count, 3);
+        assert_eq!(by_plays.top_tracks[0].total_listened_ms, 110_000);
+        assert_eq!(by_plays.skip_shame[0].label, "Skipper");
+        assert_eq!(by_plays.skip_shame[0].skip_count, 2);
+        assert!(by_plays.recent_plays.iter().all(|r| r.title != "Not Music"));
+
+        // Rank by Duration (Today).
+        let by_dur = store
+            .query_analytics(
+                &LeaderboardQuery {
+                    range: TimeRange::Today,
+                    rank_by: RankBy::DurationMs,
+                    limit: 10,
+                    source_app: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(by_dur.top_tracks[0].label, "Epic Track");
+        assert_eq!(by_dur.top_tracks[0].total_listened_ms, 600_000);
+
+        // Source filter (Chrome only, AllTime).
+        let chrome_only = store
+            .query_analytics(
+                &LeaderboardQuery {
+                    range: TimeRange::AllTime,
+                    rank_by: RankBy::Plays,
+                    limit: 10,
+                    source_app: Some("Chrome".to_string()),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(chrome_only.total_plays, 2);
+        assert_eq!(chrome_only.top_sources.len(), 1);
+        assert_eq!(chrome_only.top_sources[0].label, "Chrome");
+
+        // AllTime includes old track.
+        let all_time = store
+            .query_analytics(
+                &LeaderboardQuery {
+                    range: TimeRange::AllTime,
+                    rank_by: RankBy::Plays,
+                    limit: 10,
+                    source_app: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(all_time.total_plays, 5);
+        assert_eq!(all_time.unique_tracks, 3);
+
+        // Custom window capturing only the old track.
+        let custom = store
+            .query_analytics(
+                &LeaderboardQuery {
+                    range: TimeRange::Custom {
+                        start_unix: now - 11 * 86_400,
+                        end_unix: now - 9 * 86_400,
+                    },
+                    rank_by: RankBy::Plays,
+                    limit: 10,
+                    source_app: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(custom.total_plays, 1);
+        assert_eq!(custom.top_tracks[0].label, "Old Favorite");
+    }
+
+    #[test]
+    fn merge_tracks_flattens_chains_and_rejects_self_merge() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let now = 3_000_000;
+
+        let a = seed_session(&mut store, "Spotify.exe", "Song A", "Artist", now - 30, 40_000, PlayOutcome::Played);
+        let b = seed_session(&mut store, "Chrome", "Song B", "Artist", now - 20, 50_000, PlayOutcome::Played);
+        let c = seed_session(&mut store, "Edge", "Song C", "Artist", now - 10, 60_000, PlayOutcome::Played);
+
+        assert!(store.merge_tracks(a.id, a.id).is_err());
+
+        // Merge A -> B, then B -> C. A must flatten directly to C.
+        store.merge_tracks(a.id, b.id).unwrap();
+        store.merge_tracks(b.id, c.id).unwrap();
+
+        let a_after = store.get_track(a.id).unwrap().unwrap();
+        let b_after = store.get_track(b.id).unwrap().unwrap();
+        assert_eq!(a_after.merged_into_track_id, Some(c.id));
+        assert_eq!(b_after.merged_into_track_id, Some(c.id));
+
+        // Cycle attempt C -> A must fail because A's root is C.
+        assert!(store.merge_tracks(c.id, a.id).is_err());
+
+        let summary = store
+            .query_analytics(
+                &LeaderboardQuery {
+                    range: TimeRange::AllTime,
+                    rank_by: RankBy::Plays,
+                    limit: 10,
+                    source_app: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(summary.top_tracks.len(), 1);
+        assert_eq!(summary.top_tracks[0].track_id, Some(c.id));
+        assert_eq!(summary.top_tracks[0].play_count, 3);
+        assert_eq!(summary.top_tracks[0].total_listened_ms, 150_000);
     }
 }
