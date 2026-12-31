@@ -129,7 +129,7 @@ export function MergeModal(props: MergeModalProps) {
           placeholder="Search target tracks..."
           aria-label="Search target tracks"
           class="h-9 rounded-full bg-background px-3.5 text-[0.84rem]"
-          onInput={(ev) => setQuery(ev.currentTarget.value)}
+          onValueChange={(next) => setQuery(next)}
         />
 
         <ul class="m-0 flex max-h-[280px] list-none flex-col gap-1.5 overflow-y-auto p-0">

@@ -188,7 +188,7 @@ function RuleCard(props: {
               value={minText()}
               aria-label={`${prettySource(props.sourceApp)} minimum duration in seconds`}
               class="h-8 w-[84px] rounded-full bg-background px-3 text-[0.8rem] tabular-nums"
-              onInput={(ev) => setMinText(ev.currentTarget.value)}
+              onValueChange={(next) => setMinText(next)}
             />
             <span>Max s</span>
             <Input
@@ -199,7 +199,7 @@ function RuleCard(props: {
               value={maxText()}
               aria-label={`${prettySource(props.sourceApp)} maximum duration in seconds`}
               class="h-8 w-[84px] rounded-full bg-background px-3 text-[0.8rem] tabular-nums"
-              onInput={(ev) => setMaxText(ev.currentTarget.value)}
+              onValueChange={(next) => setMaxText(next)}
             />
           </div>
         </Show>
@@ -458,7 +458,7 @@ export function ManageModal(props: ManageModalProps) {
                 placeholder="Add app ID (e.g. Chrome, vlc.exe)"
                 aria-label="App ID"
                 class="h-9 flex-1 rounded-full bg-background px-3.5 text-[0.84rem]"
-                onInput={(ev) => setNewRuleApp(ev.currentTarget.value)}
+                onValueChange={(next) => setNewRuleApp(next)}
               />
               <Button
                 type="submit"
