@@ -15,18 +15,20 @@ serde_json = "1"
 axum = "0.7"
 rust-embed = "8"
 tokio-stream = { version = "0.1", features = ["sync"] }
+open = "5"
 
 [target.'cfg(windows)'.dependencies]
+tray-icon = "0.19"
 windows = { version = "0.58", features = [
     "Foundation",
     "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
-
-# Planned dependencies for upcoming phases:
-#
-# Phase 3 - System tray daemon & browser launcher:
-# tray-icon = "0.19"
-# open = "5"

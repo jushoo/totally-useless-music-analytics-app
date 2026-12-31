@@ -116,3 +116,24 @@ pub struct SourceRule {
     pub max_duration_secs: Option<u64>,
     pub min_duration_secs: Option<u64>,
 }
+
+/// Relationship row describing a manually merged track and its resolved target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedTrackRow {
+    pub source_id: i64,
+    pub source_title: String,
+    pub source_artist: String,
+    pub target_id: i64,
+    pub target_title: String,
+    pub target_artist: String,
+}
+
+/// Full point-in-time snapshot of local listening data for JSON/CSV exports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportSnapshot {
+    pub exported_at_unix: i64,
+    pub schema_version: u32,
+    pub tracks: Vec<CanonicalTrack>,
+    pub play_events: Vec<PlayEvent>,
+    pub source_rules: Vec<SourceRule>,
+}

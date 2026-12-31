@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::path::Path;
@@ -6,16 +7,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::get;
+use axum::routing::{delete, get, post};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -24,11 +25,21 @@ use tracing::error;
 /// Maximum number of concurrent `/api/events/stream` SSE clients.
 pub const MAX_SSE_CLIENTS: usize = 32;
 
+/// Maximum permitted JSON request body size (64 KiB) for mutation endpoints.
+pub const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum allowed duration bound (24 hours) for per-source filter rules.
+const MAX_RULE_DURATION_SECS: u64 = 86_400;
+
+/// Maximum length (chars) for `source_app` rule identifiers.
+const MAX_SOURCE_APP_CHARS: usize = 256;
+
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 use crate::analytics::{LeaderboardQuery, RankBy, TimeRange};
 use crate::config::AppConfig;
-use crate::model::{PlayOutcome, PlaybackStatus};
+use crate::model::{CanonicalTrack, ExportSnapshot, PlayOutcome, PlaybackStatus, SourceRule};
+use crate::storage::StorageError;
 use crate::storage::art::ArtCache;
 use crate::storage::sqlite::SqliteStore;
 
@@ -73,6 +84,12 @@ pub struct NowPlayingState {
     pub updated_at_unix: i64,
 }
 
+/// Control command sent from HTTP handlers to the background tracking loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlCommand {
+    SetPaused(bool),
+}
+
 /// Live event pushed over `/api/events/stream` (SSE).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -88,6 +105,10 @@ pub enum LiveEvent {
         outcome: PlayOutcome,
         listened_ms: u64,
     },
+    LibraryChanged,
+    TrackingState {
+        paused: bool,
+    },
     Resync,
 }
 
@@ -99,6 +120,7 @@ pub struct AppState {
     pub tracking_paused: Arc<AtomicBool>,
     pub now_playing_rx: watch::Receiver<Option<NowPlayingState>>,
     pub events_tx: broadcast::Sender<LiveEvent>,
+    pub control_tx: Option<mpsc::UnboundedSender<ControlCommand>>,
     pub bound_port: Option<u16>,
     pub sse_permits: Arc<Semaphore>,
 }
@@ -111,6 +133,7 @@ struct HealthResponse {
     uptime_secs: u64,
     tracking_paused: bool,
     events_logged: u64,
+    tracks_count: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -134,25 +157,67 @@ struct RecentParams {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+struct TracksParams {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IgnoreRequest {
+    ignored: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MergeRequest {
+    source_track_id: i64,
+    target_track_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct PauseRequest {
+    paused: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct PauseResponse {
+    tracking_paused: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct OkResponse {
+    ok: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportParams {
+    format: Option<String>,
+}
+
 /// Planned and active localhost HTTP routes.
 pub fn describe_routes() -> &'static [(&'static str, &'static str, &'static str)] {
     &[
         ("GET", "/", "Serve embedded web/ dashboard assets"),
         ("GET", "/art/:hash", "Serve cached local album art bytes"),
-        ("GET", "/api/health", "Daemon status and schema version"),
+        ("GET", "/api/health", "Daemon status, schema version, and counts"),
         ("GET", "/api/now-playing", "Current active SMTC session state"),
         ("GET", "/api/events/stream", "SSE live update stream"),
         ("GET", "/api/leaderboard", "On-demand ranked tracks, artists, and sources"),
         ("GET", "/api/recent", "Most recent non-ignored listening events"),
+        ("GET", "/api/tracks", "List/search active canonical tracks"),
+        ("POST", "/api/tracks/:id/ignore", "Toggle Not Music ignore flag"),
+        ("GET", "/api/tracks/ignored", "List ignored canonical tracks"),
+        ("POST", "/api/tracks/merge", "Non-destructively merge duplicate tracks"),
+        ("POST", "/api/tracks/:id/unmerge", "Unmerge a previously merged track"),
+        ("GET", "/api/tracks/merged", "List merged track relationships"),
+        ("GET", "/api/rules", "List per-app source filtering rules"),
+        ("PUT", "/api/rules", "Create or update a per-app source filtering rule"),
+        ("DELETE", "/api/rules/:source_app", "Delete a per-app source filtering rule"),
+        ("POST", "/api/control/pause", "Pause or resume playback tracking"),
+        ("GET", "/api/export", "Export local history as JSON or CSV"),
         ("GET", "/api/stats/heatmap", "Daily activity grid and 24-hour clock (planned)"),
         ("GET", "/api/stats/skips", "Skip Hall of Shame and zero-skip tracks (planned)"),
         ("GET", "/api/stats/loops", "Hyperfixation and repeat-loop detector (planned)"),
-        ("POST", "/api/tracks/:id/ignore", "Toggle Not Music ignore flag (planned)"),
-        ("POST", "/api/tracks/merge", "Non-destructively merge duplicate tracks (planned)"),
-        ("GET", "/api/rules", "List per-app source filtering rules (planned)"),
-        ("PUT", "/api/rules", "Update per-app source filtering rules (planned)"),
-        ("POST", "/api/control/pause", "Pause or resume playback tracking (planned)"),
-        ("GET", "/api/export", "Export local history as JSON or CSV (planned)"),
     ]
 }
 
@@ -166,7 +231,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/events/stream", get(events_stream_handler))
         .route("/api/leaderboard", get(leaderboard_handler))
         .route("/api/recent", get(recent_handler))
+        .route("/api/tracks", get(list_tracks_handler))
+        .route("/api/tracks/ignored", get(list_ignored_tracks_handler))
+        .route("/api/tracks/merged", get(list_merged_tracks_handler))
+        .route("/api/tracks/merge", post(merge_tracks_handler))
+        .route("/api/tracks/:id/ignore", post(ignore_track_handler))
+        .route("/api/tracks/:id/unmerge", post(unmerge_track_handler))
+        .route("/api/rules", get(list_rules_handler).put(upsert_rule_handler))
+        .route("/api/rules/:source_app", delete(delete_rule_handler))
+        .route("/api/control/pause", post(pause_handler))
+        .route("/api/export", get(export_handler))
         .fallback(static_asset_handler)
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_middleware,
@@ -206,6 +282,40 @@ async fn security_middleware(
             .is_some_and(|raw| matches!(raw, "same-origin" | "none"));
         if !site_ok {
             return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
+        }
+    }
+
+    let method = req.method();
+    if matches!(*method, Method::POST | Method::PUT | Method::DELETE) {
+        let csrf_ok = headers
+            .get("x-tumaa-request")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "1");
+        if !csrf_ok {
+            return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
+        }
+
+        if matches!(*method, Method::POST | Method::PUT) {
+            let content_type = headers.get(header::CONTENT_TYPE);
+            let has_non_zero_length = headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .is_some_and(|len| len > 0);
+            let has_transfer_encoding = headers.contains_key(header::TRANSFER_ENCODING);
+
+            if content_type.is_some() || has_non_zero_length || has_transfer_encoding {
+                let json_ok = content_type
+                    .and_then(|v| v.to_str().ok())
+                    .map(|raw| raw.split(';').next().unwrap_or("").trim())
+                    .is_some_and(|media| media.eq_ignore_ascii_case("application/json"));
+                if !json_ok {
+                    return with_security_headers(
+                        (StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected application/json")
+                            .into_response(),
+                    );
+                }
+            }
         }
     }
 
@@ -436,12 +546,14 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         let guard = store
             .lock()
             .map_err(|_| "database lock poisoned".to_string())?;
-        guard.count_events().map_err(|e| e.to_string())
+        let events = guard.count_events().map_err(|e| e.to_string())?;
+        let tracks = guard.count_tracks().map_err(|e| e.to_string())?;
+        Ok::<(u64, u64), String>((events, tracks))
     })
     .await;
 
-    let events_logged = match count_res {
-        Ok(Ok(n)) => n,
+    let (events_logged, tracks_count) = match count_res {
+        Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
             error!("health query failed: {err}");
             return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
@@ -459,6 +571,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         uptime_secs: state.started_at.elapsed().as_secs(),
         tracking_paused: state.tracking_paused.load(Ordering::Acquire),
         events_logged,
+        tracks_count,
     })
     .into_response()
 }
@@ -479,10 +592,16 @@ async fn events_stream_handler(State(state): State<Arc<AppState>>) -> Response {
             .into_response();
     };
 
-    let initial_event = LiveEvent::NowPlaying {
+    let initial_np = LiveEvent::NowPlaying {
         state: state.now_playing_rx.borrow().clone(),
     };
-    let initial = tokio_stream::once(Ok::<Event, Infallible>(encode_sse_event(&initial_event)));
+    let initial_pause = LiveEvent::TrackingState {
+        paused: state.tracking_paused.load(Ordering::Acquire),
+    };
+    let initial = tokio_stream::iter([
+        Ok::<Event, Infallible>(encode_sse_event(&initial_np)),
+        Ok::<Event, Infallible>(encode_sse_event(&initial_pause)),
+    ]);
 
     let updates = BroadcastStream::new(state.events_tx.subscribe()).filter_map(move |msg| {
         let _keep_alive = &permit;
@@ -561,6 +680,513 @@ async fn recent_handler(
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
     }
+}
+
+async fn list_tracks_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<TracksParams>,
+) -> Response {
+    let limit = params.limit.unwrap_or(100).clamp(1, 500);
+    let search = params.q;
+    let store = state.store.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        guard
+            .list_active_tracks(search.as_deref(), limit)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(rows)) => Json(rows).into_response(),
+        Ok(Err(err)) => {
+            error!("list tracks failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("list tracks join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+async fn ignore_track_handler(
+    AxumPath(track_id): AxumPath<i64>,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<IgnoreRequest>,
+) -> Response {
+    let store = state.store.clone();
+    let ignored = body.ignored;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let mut guard = store
+            .lock()
+            .map_err(|_| StorageError::Database("database lock poisoned".to_string()))?;
+        guard.set_track_ignored(track_id, ignored)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(Some(track))) => {
+            let _ = state.events_tx.send(LiveEvent::LibraryChanged);
+            Json(track).into_response()
+        }
+        Ok(Ok(None)) => (StatusCode::NOT_FOUND, "track not found").into_response(),
+        Ok(Err(err)) => {
+            error!("ignore track failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("ignore track join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+async fn list_ignored_tracks_handler(State(state): State<Arc<AppState>>) -> Response {
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        guard.list_ignored_tracks().map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(rows)) => Json(rows).into_response(),
+        Ok(Err(err)) => {
+            error!("list ignored tracks failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("list ignored tracks join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+async fn merge_tracks_handler(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<MergeRequest>,
+) -> Response {
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut guard = store
+            .lock()
+            .map_err(|_| StorageError::Database("database lock poisoned".to_string()))?;
+        guard.merge_tracks(body.source_track_id, body.target_track_id)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => {
+            let _ = state.events_tx.send(LiveEvent::LibraryChanged);
+            Json(OkResponse { ok: true }).into_response()
+        }
+        Ok(Err(StorageError::InvalidInput(msg))) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Ok(Err(StorageError::NotFound(msg))) => (StatusCode::NOT_FOUND, msg).into_response(),
+        Ok(Err(err)) => {
+            error!("merge tracks failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("merge tracks join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+async fn unmerge_track_handler(
+    AxumPath(track_id): AxumPath<i64>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut guard = store
+            .lock()
+            .map_err(|_| StorageError::Database("database lock poisoned".to_string()))?;
+        guard.unmerge_track(track_id)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(true)) => {
+            let _ = state.events_tx.send(LiveEvent::LibraryChanged);
+            Json(OkResponse { ok: true }).into_response()
+        }
+        Ok(Ok(false)) => (StatusCode::NOT_FOUND, "track is not merged").into_response(),
+        Ok(Err(err)) => {
+            error!("unmerge track failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("unmerge track join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+async fn list_merged_tracks_handler(State(state): State<Arc<AppState>>) -> Response {
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        guard.list_merged_tracks().map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(rows)) => Json(rows).into_response(),
+        Ok(Err(err)) => {
+            error!("list merged tracks failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("list merged tracks join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+async fn list_rules_handler(State(state): State<Arc<AppState>>) -> Response {
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        guard.list_source_rules().map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(rules)) => Json(rules).into_response(),
+        Ok(Err(err)) => {
+            error!("list rules failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("list rules join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+fn validate_source_app(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("source_app must not be empty");
+    }
+    if trimmed.chars().count() > MAX_SOURCE_APP_CHARS {
+        return Err("source_app exceeds maximum length");
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("source_app must not contain control characters");
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn upsert_rule_handler(
+    State(state): State<Arc<AppState>>,
+    Json(mut rule): Json<SourceRule>,
+) -> Response {
+    let source_app = match validate_source_app(&rule.source_app) {
+        Ok(s) => s,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    rule.source_app = source_app;
+
+    if let Some(max_s) = rule.max_duration_secs
+        && (max_s == 0 || max_s > MAX_RULE_DURATION_SECS)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "max_duration_secs must be between 1 and 86400",
+        )
+            .into_response();
+    }
+    if let Some(min_s) = rule.min_duration_secs
+        && min_s > MAX_RULE_DURATION_SECS
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "min_duration_secs must be between 0 and 86400",
+        )
+            .into_response();
+    }
+    if let (Some(min_s), Some(max_s)) = (rule.min_duration_secs, rule.max_duration_secs)
+        && max_s < min_s
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "max_duration_secs must be greater than or equal to min_duration_secs",
+        )
+            .into_response();
+    }
+
+    let store = state.store.clone();
+    let to_save = rule.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut guard = store
+            .lock()
+            .map_err(|_| StorageError::Database("database lock poisoned".to_string()))?;
+        guard.upsert_source_rule(&to_save)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => {
+            let _ = state.events_tx.send(LiveEvent::LibraryChanged);
+            Json(rule).into_response()
+        }
+        Ok(Err(err)) => {
+            error!("upsert rule failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("upsert rule join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+async fn delete_rule_handler(
+    AxumPath(raw_source_app): AxumPath<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let source_app = match validate_source_app(&raw_source_app) {
+        Ok(s) => s,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut guard = store
+            .lock()
+            .map_err(|_| StorageError::Database("database lock poisoned".to_string()))?;
+        guard.delete_source_rule(&source_app)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(true)) => {
+            let _ = state.events_tx.send(LiveEvent::LibraryChanged);
+            Json(OkResponse { ok: true }).into_response()
+        }
+        Ok(Ok(false)) => (StatusCode::NOT_FOUND, "source rule not found").into_response(),
+        Ok(Err(err)) => {
+            error!("delete rule failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("delete rule join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+async fn pause_handler(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PauseRequest>,
+) -> Response {
+    state
+        .tracking_paused
+        .store(body.paused, Ordering::Release);
+    if let Some(tx) = &state.control_tx {
+        let _ = tx.send(ControlCommand::SetPaused(body.paused));
+    }
+    let _ = state
+        .events_tx
+        .send(LiveEvent::TrackingState { paused: body.paused });
+    Json(PauseResponse {
+        tracking_paused: body.paused,
+    })
+    .into_response()
+}
+
+async fn export_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<ExportParams>,
+) -> Response {
+    let format = params
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .trim()
+        .to_ascii_lowercase();
+    if format != "json" && format != "csv" {
+        return (StatusCode::BAD_REQUEST, "unsupported export format").into_response();
+    }
+
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut guard = store
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        guard.export_snapshot().map_err(|e| e.to_string())
+    })
+    .await;
+
+    let snapshot = match res {
+        Ok(Ok(snap)) => snap,
+        Ok(Err(err)) => {
+            error!("export snapshot failed: {err}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+        Err(err) => {
+            error!("export worker join failed: {err}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+        }
+    };
+
+    let date_stamp = format_utc_yyyymmdd(snapshot.exported_at_unix);
+    let (body, content_type, ext) = if format == "csv" {
+        (
+            snapshot_to_csv(&snapshot).into_bytes(),
+            "text/csv; charset=utf-8",
+            "csv",
+        )
+    } else {
+        let json = match serde_json::to_vec_pretty(&snapshot) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                error!("export json serialization failed: {err}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+                    .into_response();
+            }
+        };
+        (json, "application/json; charset=utf-8", "json")
+    };
+
+    let filename = format!("attachment; filename=\"tumaa-export-{date_stamp}.{ext}\"");
+    let mut resp = Response::new(axum::body::Body::from(body));
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(val) = HeaderValue::from_str(&filename) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn snapshot_to_csv(snapshot: &ExportSnapshot) -> String {
+    let tracks_by_id: HashMap<i64, &CanonicalTrack> =
+        snapshot.tracks.iter().map(|t| (t.id, t)).collect();
+    let mut out = String::from(
+        "event_id,track_id,canonical_title,canonical_artist,canonical_album,is_ignored,merged_into_track_id,source_app,raw_title,raw_artist,raw_album,started_at_unix,ended_at_unix,listened_ms,track_duration_ms,outcome\r\n",
+    );
+
+    for ev in &snapshot.play_events {
+        let track = tracks_by_id.get(&ev.track_id).copied();
+        let canonical_title = track.map(|t| t.title.as_str()).unwrap_or("");
+        let canonical_artist = track.map(|t| t.artist.as_str()).unwrap_or("");
+        let canonical_album = track.and_then(|t| t.album.as_deref()).unwrap_or("");
+        let is_ignored = track
+            .map(|t| if t.is_ignored { "1" } else { "0" })
+            .unwrap_or("0");
+        let merged_into = track
+            .and_then(|t| t.merged_into_track_id)
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let raw_album = ev.raw_album.as_deref().unwrap_or("");
+        let duration = ev
+            .track_duration_ms
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+
+        let event_id = ev.id.to_string();
+        let track_id = ev.track_id.to_string();
+        let started = ev.started_at_unix.to_string();
+        let ended = ev.ended_at_unix.to_string();
+        let listened = ev.listened_ms.to_string();
+
+        write_csv_field(&mut out, &event_id, false);
+        out.push(',');
+        write_csv_field(&mut out, &track_id, false);
+        out.push(',');
+        write_csv_field(&mut out, canonical_title, true);
+        out.push(',');
+        write_csv_field(&mut out, canonical_artist, true);
+        out.push(',');
+        write_csv_field(&mut out, canonical_album, true);
+        out.push(',');
+        write_csv_field(&mut out, is_ignored, false);
+        out.push(',');
+        write_csv_field(&mut out, &merged_into, false);
+        out.push(',');
+        write_csv_field(&mut out, &ev.source_app, true);
+        out.push(',');
+        write_csv_field(&mut out, &ev.raw_title, true);
+        out.push(',');
+        write_csv_field(&mut out, &ev.raw_artist, true);
+        out.push(',');
+        write_csv_field(&mut out, raw_album, true);
+        out.push(',');
+        write_csv_field(&mut out, &started, false);
+        out.push(',');
+        write_csv_field(&mut out, &ended, false);
+        out.push(',');
+        write_csv_field(&mut out, &listened, false);
+        out.push(',');
+        write_csv_field(&mut out, &duration, false);
+        out.push(',');
+        write_csv_field(&mut out, ev.outcome.as_str(), true);
+        out.push_str("\r\n");
+    }
+
+    out
+}
+
+/// Pure-Rust RFC 4180 CSV field encoder with optional spreadsheet formula-injection neutralization.
+fn write_csv_field(out: &mut String, raw: &str, sanitize_formula: bool) {
+    let needs_prefix =
+        sanitize_formula && raw.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    let needs_quotes = raw.contains([',', '"', '\n', '\r']);
+
+    if !needs_prefix && !needs_quotes {
+        out.push_str(raw);
+        return;
+    }
+
+    if needs_quotes {
+        out.push('"');
+        if needs_prefix {
+            out.push('\'');
+        }
+        for ch in raw.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        out.push('\'');
+        out.push_str(raw);
+    }
+}
+
+/// Convert Unix seconds to UTC `YYYYMMDD` using Howard Hinnant's `civil_from_days`.
+fn format_utc_yyyymmdd(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}{m:02}{d:02}")
 }
 
 fn parse_leaderboard_query(params: LeaderboardParams) -> LeaderboardQuery {
@@ -671,6 +1297,7 @@ mod tests {
             tracking_paused: Arc::new(AtomicBool::new(false)),
             now_playing_rx: np_rx,
             events_tx: ev_tx,
+            control_tx: None,
             bound_port: Some(addr.port()),
             sse_permits: Arc::new(Semaphore::new(sse_limit)),
         });
@@ -689,23 +1316,32 @@ mod tests {
         (addr, shutdown_tx)
     }
 
-    async fn raw_get_with_headers(
+    async fn raw_request(
         addr: std::net::SocketAddr,
+        method: &str,
         target: &str,
         extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
         host_override: Option<&str>,
     ) -> (u16, String, Vec<u8>) {
         let default_host = format!("127.0.0.1:{}", addr.port());
         let host = host_override.unwrap_or(&default_host);
-        let mut req = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n");
+        let mut req = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n");
         for (k, v) in extra_headers {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
+        if let Some(b) = body {
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
         req.push_str("Connection: close\r\n\r\n");
+        let mut bytes = req.into_bytes();
+        if let Some(b) = body {
+            bytes.extend_from_slice(b);
+        }
 
         let buf = tokio::task::spawn_blocking(move || {
             let mut stream = std::net::TcpStream::connect(addr).unwrap();
-            stream.write_all(req.as_bytes()).unwrap();
+            stream.write_all(&bytes).unwrap();
             let mut out = Vec::new();
             stream.read_to_end(&mut out).unwrap();
             out
@@ -718,14 +1354,23 @@ mod tests {
             .position(|w| w == b"\r\n\r\n")
             .expect("HTTP header separator");
         let headers = String::from_utf8_lossy(&buf[..split]).to_string();
-        let body = buf[split + 4..].to_vec();
+        let resp_body = buf[split + 4..].to_vec();
         let status = headers
             .lines()
             .next()
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|c| c.parse::<u16>().ok())
             .unwrap_or(0);
-        (status, headers, body)
+        (status, headers, resp_body)
+    }
+
+    async fn raw_get_with_headers(
+        addr: std::net::SocketAddr,
+        target: &str,
+        extra_headers: &[(&str, &str)],
+        host_override: Option<&str>,
+    ) -> (u16, String, Vec<u8>) {
+        raw_request(addr, "GET", target, extra_headers, None, host_override).await
     }
 
     async fn raw_get(addr: std::net::SocketAddr, target: &str) -> (u16, String, Vec<u8>) {
@@ -882,5 +1527,322 @@ mod tests {
         assert_ne!(addr.port(), occupied_port);
         drop(fallback);
         drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn enforces_csrf_content_type_body_limit_and_library_mutations() {
+        let dir = unique_temp_dir("mutations");
+        let art_cache = ArtCache::new(&dir);
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let (t1, _) = store
+            .record_completed_session(&CompletedSession {
+                source_app: "Spotify.exe".to_string(),
+                raw_title: "Song One".to_string(),
+                raw_artist: "Artist A".to_string(),
+                raw_album: None,
+                art_hash: None,
+                started_at_unix: 100,
+                ended_at_unix: 160,
+                listened_ms: 60_000,
+                track_duration_ms: Some(180_000),
+                outcome: PlayOutcome::Played,
+            })
+            .unwrap();
+        let (t2, _) = store
+            .record_completed_session(&CompletedSession {
+                source_app: "Chrome".to_string(),
+                raw_title: "Song Two".to_string(),
+                raw_artist: "Artist A".to_string(),
+                raw_album: None,
+                art_hash: None,
+                started_at_unix: 200,
+                ended_at_unix: 250,
+                listened_ms: 50_000,
+                track_duration_ms: Some(180_000),
+                outcome: PlayOutcome::Played,
+            })
+            .unwrap();
+
+        let (addr, shutdown) = spawn_test_server(store, art_cache, MAX_SSE_CLIENTS).await;
+        let json_hdrs = &[
+            ("X-Tumaa-Request", "1"),
+            ("Content-Type", "application/json; charset=utf-8"),
+        ];
+
+        // CSRF header required on POST/PUT/DELETE.
+        let (s, _, _) = raw_request(
+            addr,
+            "POST",
+            "/api/control/pause",
+            &[("Content-Type", "application/json")],
+            Some(br#"{"paused":true}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 403);
+        let (s, _, _) = raw_request(
+            addr,
+            "PUT",
+            "/api/rules",
+            &[("Content-Type", "application/json")],
+            Some(br#"{"source_app":"Chrome","mode":"ignore"}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 403);
+        let (s, _, _) = raw_request(addr, "DELETE", "/api/rules/Chrome", &[], None, None).await;
+        assert_eq!(s, 403);
+
+        // Non-JSON Content-Type rejected on POST/PUT.
+        let (s, _, _) = raw_request(
+            addr,
+            "POST",
+            "/api/control/pause",
+            &[("X-Tumaa-Request", "1"), ("Content-Type", "text/plain")],
+            Some(b"paused=true"),
+            None,
+        )
+        .await;
+        assert_eq!(s, 415);
+
+        // Oversized JSON body (> 64 KiB) rejected with 413.
+        let huge = format!("{{\"source_app\":\"{}\",\"mode\":\"ignore\"}}", "a".repeat(70_000));
+        let (s, _, _) = raw_request(addr, "PUT", "/api/rules", json_hdrs, Some(huge.as_bytes()), None).await;
+        assert_eq!(s, 413);
+
+        // Pause toggle updates /api/health.
+        let (s, _, _) = raw_request(
+            addr,
+            "POST",
+            "/api/control/pause",
+            json_hdrs,
+            Some(br#"{"paused":true}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, _, body) = raw_get(addr, "/api/health").await;
+        assert_eq!(s, 200);
+        let health = String::from_utf8_lossy(&body);
+        assert!(health.contains("\"tracking_paused\":true"));
+        assert!(health.contains("\"tracks_count\":2"));
+
+        // Ignore / restore + 404 on missing track.
+        let (s, _, _) = raw_request(
+            addr,
+            "POST",
+            "/api/tracks/9999/ignore",
+            json_hdrs,
+            Some(br#"{"ignored":true}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 404);
+        let (s, _, _) = raw_request(
+            addr,
+            "POST",
+            &format!("/api/tracks/{}/ignore", t2.id),
+            json_hdrs,
+            Some(br#"{"ignored":true}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, _, body) = raw_get(addr, "/api/tracks/ignored").await;
+        assert_eq!(s, 200);
+        assert!(String::from_utf8_lossy(&body).contains("Song Two"));
+        let (s, _, _) = raw_request(
+            addr,
+            "POST",
+            &format!("/api/tracks/{}/ignore", t2.id),
+            json_hdrs,
+            Some(br#"{"ignored":false}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+
+        // Merge validation, list merged, and bodyless unmerge.
+        let self_merge = format!(
+            "{{\"source_track_id\":{},\"target_track_id\":{}}}",
+            t1.id, t1.id
+        );
+        let (s, _, _) =
+            raw_request(addr, "POST", "/api/tracks/merge", json_hdrs, Some(self_merge.as_bytes()), None).await;
+        assert_eq!(s, 400);
+
+        let missing_merge = format!("{{\"source_track_id\":{},\"target_track_id\":9999}}", t1.id);
+        let (s, _, _) =
+            raw_request(addr, "POST", "/api/tracks/merge", json_hdrs, Some(missing_merge.as_bytes()), None).await;
+        assert_eq!(s, 404);
+
+        let valid_merge = format!(
+            "{{\"source_track_id\":{},\"target_track_id\":{}}}",
+            t2.id, t1.id
+        );
+        let (s, _, _) =
+            raw_request(addr, "POST", "/api/tracks/merge", json_hdrs, Some(valid_merge.as_bytes()), None).await;
+        assert_eq!(s, 200);
+
+        let cycle_merge = format!(
+            "{{\"source_track_id\":{},\"target_track_id\":{}}}",
+            t1.id, t2.id
+        );
+        let (s, _, _) =
+            raw_request(addr, "POST", "/api/tracks/merge", json_hdrs, Some(cycle_merge.as_bytes()), None).await;
+        assert_eq!(s, 400);
+
+        let (s, _, body) = raw_get(addr, "/api/tracks/merged").await;
+        assert_eq!(s, 200);
+        assert!(String::from_utf8_lossy(&body).contains("Song Two"));
+
+        let (s, _, _) = raw_request(
+            addr,
+            "POST",
+            &format!("/api/tracks/{}/unmerge", t2.id),
+            &[("X-Tumaa-Request", "1")],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, _, _) = raw_request(
+            addr,
+            "POST",
+            &format!("/api/tracks/{}/unmerge", t2.id),
+            &[("X-Tumaa-Request", "1")],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 404);
+
+        // Source rules CRUD and validation.
+        let (s, _, _) = raw_request(
+            addr,
+            "PUT",
+            "/api/rules",
+            json_hdrs,
+            Some(br#"{"source_app":"  ","mode":"ignore"}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 400);
+        let (s, _, _) = raw_request(
+            addr,
+            "PUT",
+            "/api/rules",
+            json_hdrs,
+            Some(br#"{"source_app":"Chrome","mode":"filter","max_duration_secs":0}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 400);
+        let (s, _, _) = raw_request(
+            addr,
+            "PUT",
+            "/api/rules",
+            json_hdrs,
+            Some(br#"{"source_app":"Chrome","mode":"filter","min_duration_secs":120,"max_duration_secs":60}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 400);
+        let (s, _, _) = raw_request(
+            addr,
+            "PUT",
+            "/api/rules",
+            json_hdrs,
+            Some(br#"{"source_app":"Chrome","mode":"filter","min_duration_secs":30,"max_duration_secs":600}"#),
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, _, body) = raw_get(addr, "/api/rules").await;
+        assert_eq!(s, 200);
+        assert!(String::from_utf8_lossy(&body).contains("\"Chrome\""));
+        let (s, _, _) = raw_request(
+            addr,
+            "DELETE",
+            "/api/rules/Chrome",
+            &[("X-Tumaa-Request", "1")],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, _, _) = raw_request(
+            addr,
+            "DELETE",
+            "/api/rules/Chrome",
+            &[("X-Tumaa-Request", "1")],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 404);
+
+        let _ = shutdown.send(());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exports_json_and_escapes_csv_formulas_and_rfc4180_chars() {
+        let dir = unique_temp_dir("export");
+        let art_cache = ArtCache::new(&dir);
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let payloads = [
+            ("=CMD()|\"a,b\"\nline2", "+1Artist"),
+            ("-1Track", "@SUM(A1)"),
+            ("\tTabTitle", "\rCrArtist"),
+        ];
+        for (idx, (title, artist)) in payloads.iter().enumerate() {
+            store
+                .record_completed_session(&CompletedSession {
+                    source_app: "Chrome".to_string(),
+                    raw_title: (*title).to_string(),
+                    raw_artist: (*artist).to_string(),
+                    raw_album: None,
+                    art_hash: None,
+                    started_at_unix: 100 + idx as i64 * 100,
+                    ended_at_unix: 150 + idx as i64 * 100,
+                    listened_ms: 50_000,
+                    track_duration_ms: Some(180_000),
+                    outcome: PlayOutcome::Played,
+                })
+                .unwrap();
+        }
+
+        let (addr, shutdown) = spawn_test_server(store, art_cache, MAX_SSE_CLIENTS).await;
+
+        let (s, _, _) = raw_get(addr, "/api/export?format=xml").await;
+        assert_eq!(s, 400);
+
+        let (s, headers, body) = raw_get(addr, "/api/export?format=json").await;
+        assert_eq!(s, 200);
+        assert!(headers.to_ascii_lowercase().contains("attachment; filename=\"tumaa-export-"));
+        let parsed: ExportSnapshot = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.play_events.len(), 3);
+
+        let (s, headers, body) = raw_get(addr, "/api/export?format=csv").await;
+        assert_eq!(s, 200);
+        assert!(headers.to_ascii_lowercase().contains("text/csv"));
+        let csv = String::from_utf8(body).unwrap();
+        assert!(csv.contains("\"'=CMD()|\"\"a,b\"\"\nline2\""));
+        assert!(csv.contains("'+1Artist"));
+        assert!(csv.contains("'-1Track"));
+        assert!(csv.contains("'@SUM(A1)"));
+        assert!(csv.contains("'\tTabTitle"));
+        assert!(csv.contains("\"'\rCrArtist\""));
+
+        let _ = shutdown.send(());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formats_utc_date_correctly() {
+        assert_eq!(format_utc_yyyymmdd(0), "19700101");
+        assert_eq!(format_utc_yyyymmdd(1_709_164_800), "20240229");
+        assert_eq!(format_utc_yyyymmdd(1_767_225_600), "20260101");
     }
 }

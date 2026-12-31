@@ -13,6 +13,8 @@ pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageError {
     NotImplemented,
+    NotFound(String),
+    InvalidInput(String),
     Database(String),
     Io(String),
 }
@@ -21,6 +23,8 @@ impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotImplemented => write!(f, "storage backend is not implemented yet"),
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::Database(msg) => write!(f, "storage error: {msg}"),
             Self::Io(msg) => write!(f, "storage I/O error: {msg}"),
         }

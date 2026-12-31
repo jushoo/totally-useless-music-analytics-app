@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Runtime configuration for the TUMAA daemon and local dashboard server.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,10 +52,43 @@ impl AppConfig {
         self.data_dir.join("art")
     }
 
+    /// Path to the runtime port file written while the daemon is listening.
+    pub fn runtime_port_path(&self) -> PathBuf {
+        self.data_dir.join("runtime.port")
+    }
+
     /// Full localhost URL for the browser dashboard.
     pub fn dashboard_url(&self) -> String {
         format!("http://{}:{}", self.host, self.port)
     }
+}
+
+/// Persist the daemon's active loopback TCP port as plain ASCII digits.
+pub fn write_runtime_port(path: &Path, port: u16) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, port.to_string())
+}
+
+/// Read and validate the daemon's active loopback port from `runtime.port`.
+pub fn read_runtime_port(path: &Path) -> Option<u16> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match trimmed.parse::<u16>() {
+        Ok(port) if port > 0 => Some(port),
+        _ => None,
+    }
+}
+
+/// Best-effort removal of `runtime.port` on daemon shutdown.
+pub fn remove_runtime_port(path: &Path) {
+    let _ = fs::remove_file(path);
 }
 
 fn resolve_port(override_port: Option<std::ffi::OsString>) -> (u16, bool) {
@@ -105,6 +139,7 @@ mod tests {
         assert_eq!(cfg.dashboard_url(), "http://127.0.0.1:8742");
         assert_eq!(cfg.db_path(), cfg.data_dir.join("tumaa.db"));
         assert_eq!(cfg.art_dir(), cfg.data_dir.join("art"));
+        assert_eq!(cfg.runtime_port_path(), cfg.data_dir.join("runtime.port"));
         assert_eq!(cfg.min_play_secs, 30);
         assert!((cfg.min_play_ratio - 0.5).abs() < f32::EPSILON);
         assert_eq!(cfg.skip_threshold_secs, 15);
@@ -135,5 +170,36 @@ mod tests {
             resolve_data_dir(None, None),
             PathBuf::from("./.tumaa-data")
         );
+    }
+
+    #[test]
+    fn reads_writes_and_validates_runtime_port_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tumaa-port-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let path = dir.join("runtime.port");
+
+        assert_eq!(read_runtime_port(&path), None);
+
+        write_runtime_port(&path, 8743).unwrap();
+        assert_eq!(read_runtime_port(&path), Some(8743));
+
+        fs::write(&path, "0").unwrap();
+        assert_eq!(read_runtime_port(&path), None);
+
+        fs::write(&path, "http://evil.example").unwrap();
+        assert_eq!(read_runtime_port(&path), None);
+
+        fs::write(&path, "+8742").unwrap();
+        assert_eq!(read_runtime_port(&path), None);
+
+        remove_runtime_port(&path);
+        assert_eq!(read_runtime_port(&path), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
