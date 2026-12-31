@@ -127,16 +127,22 @@ src/
   analytics.rs     Time ranges, ranking modes, and leaderboard/recent row types
   web/mod.rs       Axum HTTP API, SSE stream, CSRF/loopback middleware, CSV/JSON export, embedded assets
   tray.rs          Windows STA system tray daemon, single-instance mutex, and console attach
-web/               Offline round minimalist black-and-white dashboard assets
+web/               SolidJS 2.0 + Solid UI + Tailwind v4 dashboard source (built to web/dist/)
 ```
 
 ---
 
 ## Quick Start
 
-You'll need Windows and a Rust toolchain (`rustup` / `cargo`). Don't ask the author how to troubleshoot `rustup`—he just prays when the terminal turns red.
+You'll need Windows, a Rust toolchain (`rustup` / `cargo`), and [Bun](https://bun.sh) for building the frontend. Don't ask the author how to troubleshoot `rustup`—he just prays when the terminal turns red.
 
 ```powershell
+# Build the SolidJS + Solid UI dashboard into web/dist/ (embedded by rust-embed)
+cd web
+bun install
+bun run build
+cd ..
+
 # Check if the compiler is in a good mood today
 cargo check
 
@@ -154,6 +160,10 @@ cargo run -- watch
 
 # Browse your existing history without starting SMTC capture
 cargo run -- serve
+
+# Optional: run Vite dev server with hot reload (proxies /api and /art to 127.0.0.1:8742)
+cd web
+bun run dev
 
 # Pick a specific port if you're feeling picky (also configurable via TUMAA_PORT)
 cargo run -- serve --port 9001
