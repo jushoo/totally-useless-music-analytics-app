@@ -7,16 +7,23 @@ export function isValidArtHash(hash: string | null | undefined): hash is string 
 export function prettySource(raw: string | null | undefined): string {
   if (!raw) return "Unknown";
   const lower = raw.toLowerCase();
-  if (lower.includes("spotify")) return "Spotify";
-  if (lower.includes("chrome")) return "Chrome";
-  if (lower.includes("msedge") || lower.includes("edge")) return "Edge";
-  if (lower.includes("firefox")) return "Firefox";
-  if (lower.includes("brave")) return "Brave";
-  if (lower.includes("vlc")) return "VLC";
-  if (lower.includes("applemusic") || lower.includes("itunes"))
+  const base = lower.replace(/\.exe$/i, "");
+  if (base === "spotify" || lower.includes("spotifyab.spotifymusic") || lower.endsWith("\\spotify.exe"))
+    return "Spotify";
+  if (base === "chrome" || base === "google chrome" || lower.endsWith("\\chrome.exe"))
+    return "Chrome";
+  if (base === "msedge" || base === "edge" || lower.endsWith("\\msedge.exe") || lower.includes("microsoftedge"))
+    return "Edge";
+  if (base === "firefox" || lower.endsWith("\\firefox.exe") || lower.includes("mozilla.firefox"))
+    return "Firefox";
+  if (base === "brave" || lower.endsWith("\\brave.exe")) return "Brave";
+  if (base === "vlc" || lower.endsWith("\\vlc.exe")) return "VLC";
+  if (base === "applemusic" || base === "itunes" || lower.includes("appleinc.applemusicwin"))
     return "Apple Music";
-  if (lower.includes("foobar")) return "foobar2000";
-  if (lower.includes("musicbee")) return "MusicBee";
+  if (base === "foobar2000" || lower.endsWith("\\foobar2000.exe"))
+    return "foobar2000";
+  if (base === "musicbee" || lower.endsWith("\\musicbee.exe"))
+    return "MusicBee";
   const cleaned = raw.replace(/\.exe$/i, "");
   return cleaned.length > 18 ? `${cleaned.slice(0, 17)}…` : cleaned;
 }
@@ -58,5 +65,48 @@ export function initials(text: string | null | undefined): string {
   const clean = (text || "").trim();
   if (!clean) return "•";
   const parts = clean.split(/\s+/).slice(0, 2);
-  return parts.map((p) => p[0].toUpperCase()).join("");
+  return parts
+    .map((p) => (Array.from(p)[0] ?? "").toUpperCase())
+    .join("");
+}
+
+export function formatBpsPct(bps: number | null | undefined): string {
+  const clamped = Math.max(0, Math.min(10000, Math.round(bps || 0)));
+  const pct = clamped / 100;
+  if (clamped % 100 === 0 || pct >= 10) {
+    return `${Math.round(pct)}%`;
+  }
+  return `${pct.toFixed(1)}%`;
+}
+
+export function formatBpsPctExact(bps: number | null | undefined): string {
+  const clamped = Math.max(0, Math.min(10000, Math.round(bps || 0)));
+  const pct = clamped / 100;
+  return clamped % 100 === 0 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
+}
+
+export function formatHourShort(hour: number): string {
+  const h = ((Math.floor(hour) % 24) + 24) % 24;
+  if (h === 0) return "12 AM";
+  if (h < 12) return `${h} AM`;
+  if (h === 12) return "12 PM";
+  return `${h - 12} PM`;
+}
+
+export function formatHour24(hour: number): string {
+  const h = ((Math.floor(hour) % 24) + 24) % 24;
+  return `${String(h).padStart(2, "0")}:00`;
+}
+
+export function formatMultiplierX10(x10: number | null | undefined): string {
+  const val = Math.max(0, Math.round(x10 || 0)) / 10;
+  return Number.isInteger(val) ? `${val.toFixed(0)}×` : `${val.toFixed(1)}×`;
+}
+
+const CANVAS_CONTROL_BIDI_RE =
+  /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
+
+export function sanitizeCanvasText(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw.replace(CANVAS_CONTROL_BIDI_RE, " ").replace(/\s+/g, " ").trim();
 }

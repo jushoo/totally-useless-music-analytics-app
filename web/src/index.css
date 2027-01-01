@@ -73,6 +73,16 @@
   animation: tumaa-pulse 1.8s ease-in-out infinite;
 }
 
+.source-bar-hatch {
+  background-image: repeating-linear-gradient(
+    135deg,
+    transparent,
+    transparent 4px,
+    color-mix(in srgb, var(--background) 38%, transparent) 4px,
+    color-mix(in srgb, var(--background) 38%, transparent) 7px
+  );
+}
+
 @layer base {
   html,
   body {

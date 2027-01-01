@@ -41,5 +41,6 @@ CREATE TABLE IF NOT EXISTS source_rules (
 
 CREATE INDEX IF NOT EXISTS idx_tracks_canonical_key ON tracks(canonical_key);
 CREATE INDEX IF NOT EXISTS idx_play_events_started_at ON play_events(started_at);
+CREATE INDEX IF NOT EXISTS idx_play_events_ended_at ON play_events(ended_at);
 CREATE INDEX IF NOT EXISTS idx_play_events_track_started ON play_events(track_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_play_events_source_app ON play_events(source_app);

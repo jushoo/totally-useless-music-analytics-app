@@ -141,3 +141,113 @@ export interface AnalyticsSummary {
   skip_shame: LeaderboardRow[];
   recent_plays: RecentPlayRow[];
 }
+
+export interface DailyActivityBucket {
+  date: string;
+  play_count: number;
+  skip_count: number;
+  listened_ms: number;
+  intensity: number;
+}
+
+export interface HourlyBucket {
+  hour: number;
+  play_count: number;
+  skip_count: number;
+  listened_ms: number;
+}
+
+export interface HeatmapStats {
+  days_window: number;
+  today_date: string;
+  active_days: number;
+  current_streak_days: number;
+  longest_streak_days: number;
+  peak_hour: number | null;
+  chronotype_label: string;
+  daily: DailyActivityBucket[];
+  hourly: HourlyBucket[];
+}
+
+export interface SkipTrackRow {
+  track_id: number;
+  title: string;
+  artist: string;
+  art_hash: string | null;
+  play_count: number;
+  skip_count: number;
+  partial_count: number;
+  total_listened_ms: number;
+  avg_skip_ms: number;
+  skip_rate_bps: number;
+}
+
+export interface BangerTrackRow {
+  track_id: number;
+  title: string;
+  artist: string;
+  art_hash: string | null;
+  play_count: number;
+  total_listened_ms: number;
+}
+
+export interface SkipStats {
+  total_plays: number;
+  total_skips: number;
+  total_partials: number;
+  overall_skip_rate_bps: number;
+  avg_skip_ms: number;
+  min_banger_plays: number;
+  hall_of_shame: SkipTrackRow[];
+  certified_bangers: BangerTrackRow[];
+}
+
+export type HyperfixationKind = "spike" | "new_obsession";
+
+export interface HyperfixationRow {
+  track_id: number;
+  title: string;
+  artist: string;
+  art_hash: string | null;
+  kind: HyperfixationKind;
+  recent_plays: number;
+  baseline_plays: number;
+  recent_listened_ms: number;
+  multiplier_x10: number | null;
+}
+
+export interface LoopStreakRow {
+  track_id: number;
+  title: string;
+  artist: string;
+  art_hash: string | null;
+  streak_count: number;
+  total_listened_ms: number;
+  started_at_unix: number;
+  ended_at_unix: number;
+}
+
+export interface LoopStats {
+  baseline_days_available: number;
+  hyperfixations: HyperfixationRow[];
+  loop_streaks: LoopStreakRow[];
+}
+
+export interface SourceShareRow {
+  source_app: string;
+  play_count: number;
+  skip_count: number;
+  total_listened_ms: number;
+  play_share_bps: number;
+  duration_share_bps: number;
+}
+
+export interface SourceSplitStats {
+  total_plays: number;
+  total_listened_ms: number;
+  sources: SourceShareRow[];
+}
+
+export type WrappedTheme = "ink" | "paper";
+
+export type WrappedAspect = "story" | "square";

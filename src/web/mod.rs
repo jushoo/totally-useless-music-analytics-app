@@ -28,6 +28,9 @@ pub const MAX_SSE_CLIENTS: usize = 32;
 /// Maximum number of concurrent `/api/export` snapshots/serializations.
 pub const MAX_CONCURRENT_EXPORTS: usize = 2;
 
+/// Maximum number of concurrent `/api/stats/*` analytics queries.
+pub const MAX_CONCURRENT_STATS_QUERIES: usize = 4;
+
 /// Maximum number of concurrent in-flight HTTP requests.
 pub const MAX_CONCURRENT_REQUESTS: usize = 128;
 
@@ -45,7 +48,10 @@ const MAX_TRACK_SEARCH_CHARS: usize = 256;
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
-use crate::analytics::{LeaderboardQuery, RankBy, TimeRange};
+use crate::analytics::{
+    HeatmapQuery, LeaderboardQuery, LoopStatsQuery, RankBy, SkipStatsQuery, SourceSplitQuery,
+    TimeRange,
+};
 use crate::config::AppConfig;
 use crate::model::{CanonicalTrack, ExportSnapshot, PlayOutcome, PlaybackStatus, SourceRule};
 use crate::storage::StorageError;
@@ -205,6 +211,47 @@ struct ExportParams {
     format: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct HeatmapParams {
+    days: Option<u32>,
+    range: Option<String>,
+    start: Option<i64>,
+    end: Option<i64>,
+    source: Option<String>,
+    tz_offset_mins: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SkipStatsParams {
+    range: Option<String>,
+    start: Option<i64>,
+    end: Option<i64>,
+    rank_by: Option<String>,
+    source: Option<String>,
+    limit: Option<usize>,
+    min_banger_plays: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoopStatsParams {
+    range: Option<String>,
+    start: Option<i64>,
+    end: Option<i64>,
+    source: Option<String>,
+    limit: Option<usize>,
+    min_recent_plays: Option<u64>,
+    min_streak: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SourceSplitParams {
+    range: Option<String>,
+    start: Option<i64>,
+    end: Option<i64>,
+    rank_by: Option<String>,
+    limit: Option<usize>,
+}
+
 /// Planned and active localhost HTTP routes.
 pub fn describe_routes() -> &'static [(&'static str, &'static str, &'static str)] {
     &[
@@ -226,9 +273,10 @@ pub fn describe_routes() -> &'static [(&'static str, &'static str, &'static str)
         ("DELETE", "/api/rules/:source_app", "Delete a per-app source filtering rule"),
         ("POST", "/api/control/pause", "Pause or resume playback tracking"),
         ("GET", "/api/export", "Export local history as JSON or CSV"),
-        ("GET", "/api/stats/heatmap", "Daily activity grid and 24-hour clock (planned)"),
-        ("GET", "/api/stats/skips", "Skip Hall of Shame and zero-skip tracks (planned)"),
-        ("GET", "/api/stats/loops", "Hyperfixation and repeat-loop detector (planned)"),
+        ("GET", "/api/stats/heatmap", "Daily activity grid and 24-hour clock"),
+        ("GET", "/api/stats/skips", "Skip Hall of Shame and zero-skip certified bangers"),
+        ("GET", "/api/stats/loops", "Hyperfixation spikes and repeat-loop detector"),
+        ("GET", "/api/stats/sources", "Per-source listening share breakdown"),
     ]
 }
 
@@ -257,6 +305,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/rules/:source_app", delete(delete_rule_handler))
         .route("/api/control/pause", post(pause_handler))
         .route("/api/export", get(export_handler))
+        .merge({
+            let stats_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_STATS_QUERIES));
+            Router::new()
+                .route("/api/stats/heatmap", get(stats_heatmap_handler))
+                .route("/api/stats/skips", get(stats_skips_handler))
+                .route("/api/stats/loops", get(stats_loops_handler))
+                .route("/api/stats/sources", get(stats_sources_handler))
+                .layer(middleware::from_fn_with_state(
+                    stats_permits,
+                    stats_concurrency_middleware,
+                ))
+        })
         .fallback(static_asset_handler)
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -264,6 +324,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             security_middleware,
         ))
         .with_state(state)
+}
+
+async fn stats_concurrency_middleware(
+    State(stats_permits): State<Arc<Semaphore>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Ok(_permit) = stats_permits.try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent analytics queries",
+        )
+            .into_response();
+    };
+    next.run(req).await
 }
 
 async fn security_middleware(
@@ -282,10 +357,8 @@ async fn security_middleware(
     if headers.get_all(header::HOST).iter().count() != 1 {
         return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
     }
-    let host_ok = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|raw| is_allowed_loopback_host(raw, state.bound_port));
+    let host_str = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let host_ok = host_str.is_some_and(|raw| is_allowed_loopback_host(raw, state.bound_port));
     if !host_ok {
         return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
     }
@@ -295,10 +368,14 @@ async fn security_middleware(
         return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
     }
     if let Some(origin_val) = headers.get(header::ORIGIN) {
-        let origin_ok = origin_val
-            .to_str()
-            .ok()
-            .is_some_and(|raw| is_allowed_origin(raw, state.bound_port));
+        let origin_ok = origin_val.to_str().ok().is_some_and(|raw| {
+            is_allowed_origin(raw, state.bound_port)
+                && host_str.is_some_and(|h| {
+                    raw.trim()
+                        .strip_prefix("http://")
+                        .is_some_and(|origin_host| origin_host.eq_ignore_ascii_case(h.trim()))
+                })
+        });
         if !origin_ok {
             return with_security_headers((StatusCode::FORBIDDEN, "forbidden").into_response());
         }
@@ -402,7 +479,7 @@ fn with_security_headers(mut resp: Response) -> Response {
 }
 
 fn parse_strict_port(raw: &str) -> Option<u16> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     match raw.parse::<u16>() {
@@ -754,6 +831,151 @@ async fn recent_handler(
     }
 }
 
+async fn stats_heatmap_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HeatmapParams>,
+) -> Response {
+    let query = HeatmapQuery {
+        days: params.days.unwrap_or(365).clamp(7, 365),
+        range: parse_time_range(params.range.as_deref(), params.start, params.end),
+        source_app: parse_source_filter(params.source),
+        tz_offset_mins: params.tz_offset_mins.map(|m| m.clamp(-840, 840)),
+    };
+    let now_unix = unix_now();
+    let store = state.store.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        guard
+            .query_heatmap_stats(&query, now_unix)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(stats)) => Json(stats).into_response(),
+        Ok(Err(err)) => {
+            error!("heatmap stats query failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("heatmap stats worker join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+async fn stats_skips_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SkipStatsParams>,
+) -> Response {
+    let query = SkipStatsQuery {
+        range: parse_time_range(params.range.as_deref(), params.start, params.end),
+        rank_by: parse_rank_by(params.rank_by.as_deref()),
+        source_app: parse_source_filter(params.source),
+        limit: params.limit.unwrap_or(10).clamp(1, 50),
+        min_banger_plays: params.min_banger_plays.unwrap_or(3).clamp(1, 50),
+    };
+    let now_unix = unix_now();
+    let store = state.store.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        guard
+            .query_skip_stats(&query, now_unix)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(stats)) => Json(stats).into_response(),
+        Ok(Err(err)) => {
+            error!("skip stats query failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("skip stats worker join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+async fn stats_loops_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<LoopStatsParams>,
+) -> Response {
+    let query = LoopStatsQuery {
+        range: parse_time_range(params.range.as_deref(), params.start, params.end),
+        source_app: parse_source_filter(params.source),
+        limit: params.limit.unwrap_or(8).clamp(1, 25),
+        min_recent_plays: params.min_recent_plays.unwrap_or(4).clamp(2, 50),
+        min_streak: params.min_streak.unwrap_or(3).clamp(2, 20),
+    };
+    let now_unix = unix_now();
+    let store = state.store.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        guard
+            .query_loop_stats(&query, now_unix)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(stats)) => Json(stats).into_response(),
+        Ok(Err(err)) => {
+            error!("loop stats query failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("loop stats worker join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+async fn stats_sources_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SourceSplitParams>,
+) -> Response {
+    let query = SourceSplitQuery {
+        range: parse_time_range(params.range.as_deref(), params.start, params.end),
+        rank_by: parse_rank_by(params.rank_by.as_deref()),
+        limit: params.limit.unwrap_or(20).clamp(1, 50),
+    };
+    let now_unix = unix_now();
+    let store = state.store.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        guard
+            .query_source_split(&query, now_unix)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(stats)) => Json(stats).into_response(),
+        Ok(Err(err)) => {
+            error!("source split query failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(err) => {
+            error!("source split worker join failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
 async fn list_tracks_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<TracksParams>,
@@ -957,6 +1179,19 @@ async fn list_rules_handler(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+fn is_disallowed_control_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 fn validate_source_app(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -965,10 +1200,7 @@ fn validate_source_app(raw: &str) -> Result<String, &'static str> {
     if trimmed.chars().count() > MAX_SOURCE_APP_CHARS {
         return Err("source_app exceeds maximum length");
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
-    {
+    if trimmed.chars().any(is_disallowed_control_or_bidi) {
         return Err("source_app must not contain control or bidi characters");
     }
     Ok(trimmed.to_string())
@@ -1287,7 +1519,14 @@ fn snapshot_to_csv(snapshot: &ExportSnapshot) -> String {
 fn write_csv_field(out: &mut String, raw: &str, sanitize_formula: bool) {
     let trimmed_formula = raw
         .trim_start_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}')
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2060}'
+                        | '\u{FEFF}'
+                )
         })
         .starts_with(['=', '+', '-', '@']);
     let needs_prefix = sanitize_formula
@@ -1336,13 +1575,13 @@ fn format_utc_yyyymmdd(unix_secs: i64) -> String {
     format!("{y:04}{m:02}{d:02}")
 }
 
-fn parse_leaderboard_query(params: LeaderboardParams) -> LeaderboardQuery {
-    let range = match params.range.as_deref() {
+fn parse_time_range(range: Option<&str>, start: Option<i64>, end: Option<i64>) -> TimeRange {
+    match range {
         Some("today") => TimeRange::Today,
         Some("7d") | Some("last_7_days") => TimeRange::Last7Days,
         Some("30d") | Some("last_30_days") => TimeRange::Last30Days,
         Some("all") | Some("all_time") => TimeRange::AllTime,
-        Some("custom") => match (params.start, params.end) {
+        Some("custom") => match (start, end) {
             (Some(start_unix), Some(end_unix)) if end_unix >= start_unix => TimeRange::Custom {
                 start_unix,
                 end_unix,
@@ -1350,24 +1589,33 @@ fn parse_leaderboard_query(params: LeaderboardParams) -> LeaderboardQuery {
             _ => TimeRange::Last7Days,
         },
         _ => TimeRange::Last7Days,
-    };
+    }
+}
 
-    let rank_by = match params.rank_by.as_deref() {
+fn parse_rank_by(raw: Option<&str>) -> RankBy {
+    match raw {
         Some("duration") | Some("duration_ms") | Some("time") => RankBy::DurationMs,
         _ => RankBy::Plays,
-    };
+    }
+}
 
-    let limit = params.limit.unwrap_or(10).clamp(1, 50);
-    let source_app = params
-        .source
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+fn parse_source_filter(raw: Option<String>) -> Option<String> {
+    raw.map(|s| {
+        s.trim()
+            .chars()
+            .filter(|c| !is_disallowed_control_or_bidi(*c))
+            .take(MAX_SOURCE_APP_CHARS)
+            .collect::<String>()
+    })
+    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+}
 
+fn parse_leaderboard_query(params: LeaderboardParams) -> LeaderboardQuery {
     LeaderboardQuery {
-        range,
-        rank_by,
-        limit,
-        source_app,
+        range: parse_time_range(params.range.as_deref(), params.start, params.end),
+        rank_by: parse_rank_by(params.rank_by.as_deref()),
+        limit: params.limit.unwrap_or(10).clamp(1, 50),
+        source_app: parse_source_filter(params.source),
     }
 }
 
@@ -2159,5 +2407,134 @@ mod tests {
         assert_eq!(format_utc_yyyymmdd(0), "19700101");
         assert_eq!(format_utc_yyyymmdd(1_709_164_800), "20240229");
         assert_eq!(format_utc_yyyymmdd(1_767_225_600), "20260101");
+    }
+
+    #[tokio::test]
+    async fn serves_phase_4_stats_endpoints_with_clamping_and_security_headers() {
+        let dir = unique_temp_dir("phase4");
+        let art_cache = ArtCache::new(&dir);
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let now = unix_now();
+
+        for i in 0..3 {
+            store
+                .record_completed_session(&CompletedSession {
+                    source_app: "Spotify.exe".to_string(),
+                    raw_title: "Loop Track".to_string(),
+                    raw_artist: "Obsession Artist".to_string(),
+                    raw_album: None,
+                    art_hash: None,
+                    started_at_unix: now - 1_200 + i * 240,
+                    ended_at_unix: now - 1_020 + i * 240,
+                    listened_ms: 180_000,
+                    track_duration_ms: Some(180_000),
+                    outcome: PlayOutcome::Played,
+                })
+                .unwrap();
+        }
+        store
+            .record_completed_session(&CompletedSession {
+                source_app: "Chrome".to_string(),
+                raw_title: "Skipped Track".to_string(),
+                raw_artist: "Nope".to_string(),
+                raw_album: None,
+                art_hash: None,
+                started_at_unix: now - 100,
+                ended_at_unix: now - 95,
+                listened_ms: 5_000,
+                track_duration_ms: Some(180_000),
+                outcome: PlayOutcome::Skipped,
+            })
+            .unwrap();
+
+        let (addr, shutdown) = spawn_test_server(store, art_cache, MAX_SSE_CLIENTS).await;
+
+        let endpoints = [
+            "/api/stats/heatmap?days=9999&tz_offset_mins=99999&range=all",
+            "/api/stats/skips?range=all&limit=999&min_banger_plays=0",
+            "/api/stats/loops?range=all&limit=999&min_streak=0&min_recent_plays=0",
+            "/api/stats/sources?range=all&rank_by=duration&limit=999",
+        ];
+
+        for target in endpoints {
+            // Valid loopback request succeeds with strict security headers and unchanged CSP.
+            let (s, hdrs, body) = raw_get(addr, target).await;
+            assert_eq!(s, 200, "expected 200 for {target}");
+            let lower = hdrs.to_ascii_lowercase();
+            assert!(lower.contains(&format!("content-security-policy: {}", CSP_HEADER.to_ascii_lowercase())));
+            assert!(lower.contains("cache-control: no-store"));
+            assert!(lower.contains("x-content-type-options: nosniff"));
+            assert!(lower.contains("x-frame-options: deny"));
+
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if target.starts_with("/api/stats/heatmap") {
+                assert_eq!(json["days_window"], 365);
+                assert_eq!(json["hourly"].as_array().unwrap().len(), 24);
+            } else if target.starts_with("/api/stats/skips") {
+                assert_eq!(json["min_banger_plays"], 1);
+                assert_eq!(json["certified_bangers"][0]["title"], "Loop Track");
+                assert_eq!(json["hall_of_shame"][0]["title"], "Skipped Track");
+            } else if target.starts_with("/api/stats/loops") {
+                assert_eq!(json["loop_streaks"][0]["streak_count"], 3);
+            } else if target.starts_with("/api/stats/sources") {
+                assert_eq!(json["sources"].as_array().unwrap().len(), 2);
+                assert_eq!(json["sources"][0]["source_app"], "Spotify.exe");
+            }
+
+            // Cross-site / bad Host / bad Origin blocked on every new stats route.
+            let (s, _, _) =
+                raw_get_with_headers(addr, target, &[], Some("evil.example:8742")).await;
+            assert_eq!(s, 403, "expected 403 on bad Host for {target}");
+            let (s, _, _) = raw_get_with_headers(
+                addr,
+                target,
+                &[("Origin", "https://evil.example")],
+                None,
+            )
+            .await;
+            assert_eq!(s, 403, "expected 403 on bad Origin for {target}");
+            let (s, _, _) = raw_get_with_headers(
+                addr,
+                target,
+                &[("Sec-Fetch-Site", "cross-site")],
+                None,
+            )
+            .await;
+            assert_eq!(s, 403, "expected 403 on cross-site fetch for {target}");
+        }
+
+        // Verify lower-bound clamping, negative TZ offset clamping, and bogus range fallback.
+        let (s, _, body) = raw_get(
+            addr,
+            "/api/stats/heatmap?days=1&tz_offset_mins=-99999&range=bogus",
+        )
+        .await;
+        assert_eq!(s, 200);
+        let hm: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(hm["days_window"], 7);
+        assert_eq!(hm["hourly"].as_array().unwrap().len(), 24);
+
+        let (s, _, body) = raw_get(addr, "/api/stats/sources?range=all&limit=0").await;
+        assert_eq!(s, 200);
+        let src: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(src["sources"].as_array().unwrap().len(), 1);
+
+        // describe_routes() no longer marks implemented Phase 4 routes as planned.
+        let routes = describe_routes();
+        for path in [
+            "/api/stats/heatmap",
+            "/api/stats/skips",
+            "/api/stats/loops",
+            "/api/stats/sources",
+        ] {
+            let entry = routes
+                .iter()
+                .find(|(_, p, _)| *p == path)
+                .unwrap_or_else(|| panic!("missing route description for {path}"));
+            assert!(!entry.2.contains("planned"), "route {path} still marked planned");
+        }
+
+        let _ = shutdown.send(());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

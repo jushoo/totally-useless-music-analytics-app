@@ -22,9 +22,9 @@ TUMAA stays on your machine, talks straight to Windows' built-in media controls,
 
 ---
 
-## What Actually Works Right Now (Phases 1–3 — Silent System Tray Daemon + Dashboard + Library Hygiene)
+## What Actually Works Right Now (Phases 1–4 — Tray Daemon + Library Hygiene + Peak Analytics)
 
-Current status on this branch: **the silent Windows system tray daemon, the live monochrome browser dashboard, and reversible library-hygiene controls all work.** Double-click `tumaa.exe` in release mode and it quietly parks a little monochrome vinyl icon in your notification area with no terminal window haunting your taskbar.
+Current status on this branch: **the silent Windows system tray daemon, the live monochrome browser dashboard, reversible library-hygiene controls, and all five Phase 4 "totally useless" analytics views all work.** Double-click `tumaa.exe` in release mode and it quietly parks a little monochrome vinyl icon in your notification area with no terminal window haunting your taskbar.
 
 ### Playback Capture & Session Tracking
 - **Zero-API-Key Windows SMTC Capture:** Hooks into Windows System Media Transport Controls (`GlobalSystemMediaTransportControlsSessionManager`) to watch Spotify, YouTube, YouTube Music, Chrome, Edge, Firefox, VLC, foobar2000, and pretty much anything else Windows sees playing audio.
@@ -60,6 +60,13 @@ Current status on this branch: **the silent Windows system tray daemon, the live
 - **JSON & CSV Exports (`/api/export`):** Download a point-in-time snapshot as JSON or RFC 4180 CSV with automatic spreadsheet formula-injection neutralization.
 - **Mutation Security:** All `POST`/`PUT`/`DELETE`/`PATCH` endpoints require `X-Tumaa-Request: 1`, JSON `Content-Type` when sending a body, single-value headers (duplicates rejected), `Cache-Control: no-store`, concurrency caps, and a `64 KiB` body limit on top of loopback `Host`/`Origin`/`Sec-Fetch-Site` checks.
 
+### Phase 4 — Peak "Totally Useless" Analytics
+- **Daily Listening Heatmap & 24-Hour Clock (`/api/stats/heatmap`):** GitHub-style 53-week monochrome contribution grid, current/longest streaks, and a 24-hour local-time (`localtime`) histogram with peak hour & chronotype badge (`Late-Night Owl`, `Early Bird`, `Daytime Listener`, `Evening Unwinder`).
+- **Skip Hall of Shame vs. Zero-Skip Certified Bangers (`/api/stats/skips`):** Upgrades the dashboard into a dual-tab comparison showing overall skip rate, average time before smashing Next, and tracks you've played 3+ times with zero skips.
+- **Hyperfixation / Loop Detector (`/api/stats/loops`):** Flags weekly baseline spikes (`>= 2×` your prior 28-day average) and new obsessions, plus back-to-back repeat streaks (consecutive plays within 5 minutes) with full merged-track coalescing.
+- **Source Split Breakdown (`/api/stats/sources`):** Monochrome stacked percentage bar and clickable per-app ratios (`Plays` or `Time`) across Spotify, YouTube/browsers, and local players.
+- **Offline "Mini Wrapped" Card Generator:** 100% client-side Canvas 2D renderer (`Ink` / `Paper` themes, `1080×1920` Story & `1080×1080` Square formats) using local `Geist Variable` and same-origin `/art/:hash` covers—download or copy PNG without relaxing CSP or touching the internet.
+
 ### Localhost HTTP API & Monochrome Dashboard (Phase 2)
 - **Embedded Axum Server (`127.0.0.1:8742`):** Static assets are baked straight into the single `.exe` via `rust-embed`—reuse the browser you already have open instead of shipping another 600 MB Chromium instance. Automatically falls back to the next free loopback port if `8742` is busy or Windows gets moody, and supports `--port <PORT>` / `TUMAA_PORT`.
 - **Live Now Playing + SSE Stream (`/api/events/stream`):** Instant track, pause, and play updates pushed straight to your browser (capped at 32 concurrent clients with automatic lag `resync`), paired with a smooth progress bar that doesn't snap backwards every two seconds.
@@ -93,11 +100,11 @@ The author swears he's going to prompt his way through the rest of these. Probab
 - [x] **Full Data Exports (`/api/export`):** Download your entire listening history as **JSON** or **CSV** whenever you want.
 
 ### Phase 4 — Peak "Totally Useless" Analytics
-- [ ] **Daily Listening Heatmap & 24-Hour Clock:** A GitHub-style contribution grid plus an hourly breakdown so you can stare directly at your 3 AM life choices.
-- [ ] **Skip Hall of Shame vs. Zero-Skip Certified Bangers:** Expose the tracks you claim to love versus the ones you smash Next on before the drums even kick in.
-- [ ] **Hyperfixation / Loop Detector:** Automatically flags whatever song suddenly spiked 400% above your normal listening baseline this week.
-- [ ] **Source Split Breakdown:** See the exact ratio of your habits (e.g., `68% Spotify, 29% YouTube, 3% VLC`).
-- [ ] **Offline "Mini Wrapped" Card Generator:** Client-side `<canvas>` / SVG shareable summary cards generated 100% locally—no waiting for December.
+- [x] **Daily Listening Heatmap & 24-Hour Clock:** A GitHub-style contribution grid plus an hourly breakdown so you can stare directly at your 3 AM life choices.
+- [x] **Skip Hall of Shame vs. Zero-Skip Certified Bangers:** Expose the tracks you claim to love versus the ones you smash Next on before the drums even kick in.
+- [x] **Hyperfixation / Loop Detector:** Automatically flags whatever song suddenly spiked above your normal listening baseline this week—or got looped back-to-back.
+- [x] **Source Split Breakdown:** See the exact ratio of your habits (e.g., `68% Spotify, 29% YouTube, 3% VLC`).
+- [x] **Offline "Mini Wrapped" Card Generator:** Client-side `<canvas>` shareable summary cards generated 100% locally—no waiting for December.
 - [ ] **Quantum Blockchain Skip Auditing & Automated Tax Filing:** Mints every sub-15-second skip onto a zero-knowledge L2 ledger, negotiates your internet bill over VoIP, and unlocks a secret boss fight if you replay the same chorus twelve times in a row. *(Note from whoever actually wrote this file: if this bullet point made it onto `main`, congratulations—you now have hard evidence that the author didn't even read this README update before hitting merge. Please open an issue and pretend you're genuinely hyped for the tax filing feature.)*
 
 ### Phase ∞ — Someday, Maybe (Don't Hold Your Breath)

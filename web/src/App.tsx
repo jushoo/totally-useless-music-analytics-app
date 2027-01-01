@@ -2,33 +2,46 @@ import { createEffect, createMemo, createSignal, onSettled } from "solid-js";
 
 import { FilterBar } from "~/components/FilterBar";
 import { Header } from "~/components/Header";
+import { HyperfixationCard } from "~/components/HyperfixationCard";
 import { LeaderboardCard } from "~/components/LeaderboardCard";
+import { ListeningRhythmCard } from "~/components/ListeningRhythmCard";
 import { ManageModal } from "~/components/ManageModal";
 import { MergeModal } from "~/components/MergeModal";
 import { NowPlayingCard } from "~/components/NowPlayingCard";
 import { RecentActivityCard } from "~/components/RecentActivityCard";
+import { SkipAnalyticsCard } from "~/components/SkipAnalyticsCard";
+import { SourceSplitCard } from "~/components/SourceSplitCard";
 import { StatsStrip } from "~/components/StatsStrip";
 import { Toast, type ToastState } from "~/components/Toast";
+import { WrappedModal } from "~/components/WrappedModal";
 import {
   connectEventStream,
+  fetchHeatmapStats,
   fetchLeaderboard,
+  fetchLoopStats,
   fetchNowPlaying,
+  fetchSkipStats,
+  fetchSourceSplit,
   setTrackIgnored,
   setTrackingPaused as postTrackingPaused,
 } from "~/lib/api";
-import { prettySource } from "~/lib/format";
 import type {
   AnalyticsSummary,
   ConnectionMode,
+  HeatmapStats,
+  LoopStats,
   ManageTabKey,
   MergeSourceTrack,
   NowPlayingState,
   RankByKey,
+  SkipStats,
+  SourceSplitStats,
   TimeRangeKey,
 } from "~/lib/types";
 
 const DEFAULT_NOTICE = "Local-only · 127.0.0.1 · Zero cloud sync";
 const OFFLINE_NOTICE = "Cannot reach local TUMAA daemon on 127.0.0.1.";
+const SSE_REFRESH_DEBOUNCE_MS = 150;
 
 export function App() {
   const [range, setRange] = createSignal<TimeRangeKey>("7d");
@@ -47,6 +60,13 @@ export function App() {
   const [leaderboard, setLeaderboard] = createSignal<AnalyticsSummary | null>(
     null,
   );
+  const [heatmap, setHeatmap] = createSignal<HeatmapStats | null>(null);
+  const [skipStats, setSkipStats] = createSignal<SkipStats | null>(null);
+  const [loopStats, setLoopStats] = createSignal<LoopStats | null>(null);
+  const [sourceSplit, setSourceSplit] = createSignal<SourceSplitStats | null>(
+    null,
+  );
+
   const [isLoading, setIsLoading] = createSignal<boolean>(true);
   const [sseOpen, setSseOpen] = createSignal<boolean>(false);
   const [connPhase, setConnPhase] = createSignal<
@@ -54,6 +74,7 @@ export function App() {
   >("connecting");
   const [notice, setNotice] = createSignal<string>(DEFAULT_NOTICE);
 
+  const [wrappedOpen, setWrappedOpen] = createSignal<boolean>(false);
   const [manageOpen, setManageOpen] = createSignal<boolean>(false);
   const [manageTab, setManageTab] = createSignal<ManageTabKey>("sources");
   const [mergeSource, setMergeSource] = createSignal<MergeSourceTrack | null>(
@@ -67,8 +88,10 @@ export function App() {
   const [tickNowMs, setTickNowMs] = createSignal<number>(Date.now());
   const [tickPerfMs, setTickPerfMs] = createSignal<number>(performance.now());
 
-  let leaderboardReqId = 0;
+  let analyticsReqId = 0;
+  let nowPlayingReqId = 0;
   let needsResyncOnOpen = false;
+  let sseDebounceTimer: number | undefined;
 
   const statusInfo = createMemo<{ mode: ConnectionMode; label: string }>(() => {
     const phase = connPhase();
@@ -107,39 +130,89 @@ export function App() {
   };
 
   const refreshNowPlaying = async () => {
+    const reqId = ++nowPlayingReqId;
     const data = await fetchNowPlaying();
+    if (reqId !== nowPlayingReqId) return;
     setNowPlaying(data.now_playing ?? null);
     setReceivedAtPerfMs(performance.now());
     setTrackingPaused(Boolean(data.tracking_paused));
   };
 
-  const refreshLeaderboard = async (
+  const refreshAnalytics = async (
     nextRange = range(),
     nextSort = sort(),
     nextSource = source(),
   ) => {
-    const reqId = ++leaderboardReqId;
-    const data = await fetchLeaderboard({
-      range: nextRange,
-      sort: nextSort,
-      source: nextSource,
-      limit: 10,
-    });
-    if (reqId !== leaderboardReqId) return;
+    const reqId = ++analyticsReqId;
+    const [lbRes, hmRes, skipsRes, loopsRes, splitRes] =
+      await Promise.allSettled([
+        fetchLeaderboard({
+          range: nextRange,
+          sort: nextSort,
+          source: nextSource,
+          limit: 10,
+        }),
+        fetchHeatmapStats({
+          range: nextRange,
+          source: nextSource,
+          days: 365,
+        }),
+        fetchSkipStats({
+          range: nextRange,
+          sort: nextSort,
+          source: nextSource,
+          limit: 10,
+        }),
+        fetchLoopStats({
+          range: nextRange,
+          source: nextSource,
+          limit: 8,
+        }),
+        fetchSourceSplit({
+          range: nextRange,
+          sort: nextSort,
+          limit: 20,
+        }),
+      ]);
+    if (reqId !== analyticsReqId) return;
 
-    const sources = Array.isArray(data.available_sources)
-      ? data.available_sources
-      : [];
-    if (nextSource !== "all" && !sources.includes(nextSource)) {
-      setSource("all");
-      return;
+    if (lbRes.status === "fulfilled") {
+      const lb = lbRes.value;
+      const sources = Array.isArray(lb.available_sources)
+        ? lb.available_sources
+        : [];
+      if (nextSource !== "all" && !sources.includes(nextSource)) {
+        setSource("all");
+        return;
+      }
+      setLeaderboard(lb);
     }
-    setLeaderboard(data);
+    if (hmRes.status === "fulfilled") setHeatmap(hmRes.value);
+    if (skipsRes.status === "fulfilled") setSkipStats(skipsRes.value);
+    if (loopsRes.status === "fulfilled") setLoopStats(loopsRes.value);
+    if (splitRes.status === "fulfilled") setSourceSplit(splitRes.value);
+
+    const allFailed = [lbRes, hmRes, skipsRes, loopsRes, splitRes].every(
+      (r) => r.status === "rejected",
+    );
+    if (allFailed) {
+      throw new Error("Failed to load analytics");
+    }
+  };
+
+  const scheduleAnalyticsRefresh = () => {
+    if (sseDebounceTimer !== undefined) {
+      window.clearTimeout(sseDebounceTimer);
+    }
+    sseDebounceTimer = window.setTimeout(() => {
+      sseDebounceTimer = undefined;
+      refreshAnalytics().catch(() => {});
+    }, SSE_REFRESH_DEBOUNCE_MS);
   };
 
   const refreshAll = async () => {
     try {
-      await Promise.all([refreshNowPlaying(), refreshLeaderboard()]);
+      await Promise.all([refreshNowPlaying(), refreshAnalytics()]);
       needsResyncOnOpen = false;
       setConnPhase("online");
       setNotice(DEFAULT_NOTICE);
@@ -170,11 +243,11 @@ export function App() {
   const hideTrackWithUndo = async (trackId: number, label: string) => {
     try {
       await setTrackIgnored(trackId, true);
-      await refreshLeaderboard();
+      await refreshAnalytics();
       showToast(`Hidden "${label}" from leaderboards`, "Undo", async () => {
         try {
           await setTrackIgnored(trackId, false);
-          await refreshLeaderboard();
+          await refreshAnalytics();
           showToast(`Restored "${label}"`);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -190,7 +263,7 @@ export function App() {
   createEffect(
     () => [range(), sort(), source()] as const,
     ([nextRange, nextSort, nextSource]) => {
-      refreshLeaderboard(nextRange, nextSort, nextSource).catch(() => {});
+      refreshAnalytics(nextRange, nextSort, nextSource).catch(() => {});
     },
     { defer: true },
   );
@@ -209,14 +282,16 @@ export function App() {
       },
       onEvent: (msg) => {
         if (msg.kind === "now_playing") {
+          nowPlayingReqId++;
           setNowPlaying(msg.state ?? null);
           setReceivedAtPerfMs(performance.now());
         } else if (msg.kind === "tracking_state") {
+          nowPlayingReqId++;
           setTrackingPaused(Boolean(msg.paused));
         } else if (msg.kind === "session_recorded") {
-          refreshLeaderboard().catch(() => {});
+          scheduleAnalyticsRefresh();
         } else if (msg.kind === "library_changed") {
-          refreshLeaderboard().catch(() => {});
+          scheduleAnalyticsRefresh();
           setLibraryVersion((v) => v + 1);
         } else if (msg.kind === "resync") {
           void refreshAll();
@@ -237,6 +312,9 @@ export function App() {
     return () => {
       closeStream();
       window.clearInterval(intervalId);
+      if (sseDebounceTimer !== undefined) {
+        window.clearTimeout(sseDebounceTimer);
+      }
     };
   });
 
@@ -250,6 +328,7 @@ export function App() {
         onTogglePause={() => {
           void handleTogglePause();
         }}
+        onOpenWrapped={() => setWrappedOpen(true)}
         onOpenManage={() => setManageOpen(true)}
         onRefresh={() => {
           void refreshAll();
@@ -299,28 +378,33 @@ export function App() {
           emptyText="No artists in this time range."
         />
 
-        <LeaderboardCard
-          title="Top sources"
-          rows={leaderboard()?.top_sources ?? []}
-          loading={isLoading()}
-          sort={sort()}
-          avatar={null}
-          formatLabel={prettySource}
-          emptyText="No sources in this time range."
-        />
+        <ListeningRhythmCard data={heatmap()} loading={isLoading()} />
 
-        <LeaderboardCard
-          title="Skip hall of shame"
-          rows={leaderboard()?.skip_shame ?? []}
+        <SkipAnalyticsCard
+          data={skipStats()}
           loading={isLoading()}
           sort={sort()}
-          mode="skips"
-          avatar="square"
-          emptyText="Zero skips. Suspiciously disciplined."
           onMergeTrack={setMergeSource}
           onHideTrack={(id, label) => {
             void hideTrackWithUndo(id, label);
           }}
+        />
+
+        <HyperfixationCard
+          data={loopStats()}
+          loading={isLoading()}
+          onMergeTrack={setMergeSource}
+          onHideTrack={(id, label) => {
+            void hideTrackWithUndo(id, label);
+          }}
+        />
+
+        <SourceSplitCard
+          data={sourceSplit()}
+          loading={isLoading()}
+          sort={sort()}
+          activeSource={source()}
+          onSelectSource={setSource}
         />
 
         <RecentActivityCard
@@ -333,6 +417,13 @@ export function App() {
         <span>{notice()}</span>
       </footer>
 
+      <WrappedModal
+        open={wrappedOpen()}
+        initialRange={range()}
+        onClose={() => setWrappedOpen(false)}
+        onNotify={(msg) => showToast(msg)}
+      />
+
       <ManageModal
         open={manageOpen()}
         tab={manageTab()}
@@ -340,7 +431,7 @@ export function App() {
         libraryVersion={libraryVersion()}
         onTabChange={setManageTab}
         onClose={() => setManageOpen(false)}
-        onLibraryChanged={refreshLeaderboard}
+        onLibraryChanged={refreshAnalytics}
         onNotify={(msg) => showToast(msg)}
       />
 
@@ -348,7 +439,7 @@ export function App() {
         source={mergeSource()}
         onClose={() => setMergeSource(null)}
         onMerged={async (srcTitle, targetTitle) => {
-          await refreshLeaderboard();
+          await refreshAnalytics();
           showToast(`Merged "${srcTitle}" into "${targetTitle}"`);
         }}
         onNotify={(msg) => showToast(msg)}
