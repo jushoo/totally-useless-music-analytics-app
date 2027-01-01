@@ -6,6 +6,7 @@
 # Private planning notes
 /docs/plan.md
 /docs/plan/
+/docs/plans/
 
 # Local runtime data & databases
 *.db

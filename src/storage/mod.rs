@@ -61,6 +61,7 @@ mod tests {
             "CREATE TABLE IF NOT EXISTS source_rules",
             "idx_tracks_canonical_key",
             "idx_play_events_started_at",
+            "idx_play_events_ended_at",
             "idx_play_events_track_started",
             "idx_play_events_source_app",
         ] {

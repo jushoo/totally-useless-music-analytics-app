@@ -7,6 +7,7 @@ import {
   RefreshIcon,
   SunIcon,
   VinylLogoIcon,
+  WrappedCardIcon,
 } from "~/components/icons";
 import { theme, toggleTheme } from "~/lib/theme";
 import type { ConnectionMode } from "~/lib/types";
@@ -18,6 +19,7 @@ export interface HeaderProps {
   trackingPaused: boolean;
   pauseBusy: boolean;
   onTogglePause: () => void;
+  onOpenWrapped: () => void;
   onOpenManage: () => void;
   onRefresh: () => void;
 }
@@ -64,6 +66,17 @@ export function Header(props: HeaderProps) {
           onClick={props.onTogglePause}
         >
           {props.trackingPaused ? "Resume" : "Pause"}
+        </Button>
+
+        <Button
+          variant="outline"
+          size="sm"
+          class="h-[34px] gap-1.5 rounded-full bg-card px-3.5 text-[0.8rem] font-medium hover:bg-secondary"
+          type="button"
+          onClick={props.onOpenWrapped}
+        >
+          <WrappedCardIcon />
+          <span>Wrapped</span>
         </Button>
 
         <Button

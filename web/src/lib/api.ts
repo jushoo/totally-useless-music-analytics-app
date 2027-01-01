@@ -2,12 +2,16 @@ import type {
   AnalyticsSummary,
   CanonicalTrack,
   HealthResponse,
+  HeatmapStats,
   LiveEvent,
+  LoopStats,
   MergedTrackRow,
   NowPlayingResponse,
   PauseResponse,
   RankByKey,
+  SkipStats,
   SourceRule,
+  SourceSplitStats,
   TimeRangeKey,
 } from "./types";
 
@@ -73,6 +77,101 @@ export async function fetchLeaderboard(
   const res = await fetch(`/api/leaderboard?${params}`, { cache: "no-store" });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.json()) as AnalyticsSummary;
+}
+
+export interface FetchHeatmapOptions {
+  range: TimeRangeKey;
+  source: string;
+  days?: number;
+}
+
+export async function fetchHeatmapStats(
+  opts: FetchHeatmapOptions,
+): Promise<HeatmapStats> {
+  const params = new URLSearchParams({
+    days: String(opts.days ?? 365),
+    range: opts.range,
+  });
+  if (opts.source && opts.source !== "all") {
+    params.set("source", opts.source);
+  }
+  // Omit tz_offset_mins so the local daemon uses Windows SQLite 'localtime'.
+  const res = await fetch(`/api/stats/heatmap?${params}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as HeatmapStats;
+}
+
+export interface FetchSkipStatsOptions {
+  range: TimeRangeKey;
+  sort: RankByKey;
+  source: string;
+  limit?: number;
+  minBangerPlays?: number;
+}
+
+export async function fetchSkipStats(
+  opts: FetchSkipStatsOptions,
+): Promise<SkipStats> {
+  const params = new URLSearchParams({
+    range: opts.range,
+    rank_by: opts.sort,
+    limit: String(opts.limit ?? 10),
+    min_banger_plays: String(opts.minBangerPlays ?? 3),
+  });
+  if (opts.source && opts.source !== "all") {
+    params.set("source", opts.source);
+  }
+  const res = await fetch(`/api/stats/skips?${params}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as SkipStats;
+}
+
+export interface FetchLoopStatsOptions {
+  range: TimeRangeKey;
+  source: string;
+  limit?: number;
+  minRecentPlays?: number;
+  minStreak?: number;
+}
+
+export async function fetchLoopStats(
+  opts: FetchLoopStatsOptions,
+): Promise<LoopStats> {
+  const params = new URLSearchParams({
+    range: opts.range,
+    limit: String(opts.limit ?? 8),
+    min_recent_plays: String(opts.minRecentPlays ?? 4),
+    min_streak: String(opts.minStreak ?? 3),
+  });
+  if (opts.source && opts.source !== "all") {
+    params.set("source", opts.source);
+  }
+  const res = await fetch(`/api/stats/loops?${params}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as LoopStats;
+}
+
+export interface FetchSourceSplitOptions {
+  range: TimeRangeKey;
+  sort: RankByKey;
+  limit?: number;
+}
+
+export async function fetchSourceSplit(
+  opts: FetchSourceSplitOptions,
+): Promise<SourceSplitStats> {
+  const params = new URLSearchParams({
+    range: opts.range,
+    rank_by: opts.sort,
+    limit: String(opts.limit ?? 20),
+  });
+  const res = await fetch(`/api/stats/sources?${params}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as SourceSplitStats;
 }
 
 export async function setTrackingPaused(
