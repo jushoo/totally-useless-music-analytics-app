@@ -1,4 +1,7 @@
 /target/
+/web/node_modules/
+/web/dist/
+/web/.vite/
 
 # Private planning notes
 /docs/plan.md
